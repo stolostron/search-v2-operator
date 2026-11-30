@@ -315,6 +315,7 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return *result, err
 	}
 	externalDB, externalDBErr := r.validateExternalPostgres(ctx, instance)
+	r.reportExternalDBStatus(ctx, instance, externalDB, externalDBErr)
 	if externalDBErr != nil {
 		log.Error(externalDBErr, "External PostgreSQL validation failed; skipping Search database switch")
 	} else {
