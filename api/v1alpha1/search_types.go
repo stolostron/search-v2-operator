@@ -56,14 +56,12 @@ type SearchSpec struct {
 	AvailabilityConfig AvailabilityType `json:"availabilityConfig,omitempty"`
 
 	// +optional
-	// Reserved for external PostgreSQL configuration.
-	// External database integration is not yet enabled.
+	// [Development Preview] External PostgreSQL integration is not yet supported.
 	//
-	// Name of a customer-provided Secret, in the same namespace as this Search CR,
-	// holding the connection details for an external PostgreSQL instance (version 16 or later).
-	// The Secret is owned by the customer.
+	// Name of a Secret, in the same namespace as this Search CR, holding
+	// the connection details for an external PostgreSQL instance (version 16 or later).
 	//
-	// Both roles connect to the same endpoint with different credentials.
+	// Reader and writer roles connect to the same endpoint with different credentials.
 	//
 	// Required keys:
 	//   database-host   Hostname of the PostgreSQL instance, for example "pg.example.com".
