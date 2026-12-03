@@ -74,8 +74,8 @@ var SearchCollectorImage string = os.Getenv("COLLECTOR_IMAGE")
 type GlobalValues struct {
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy"`
 	ImagePullSecret string            `json:"imagePullSecret"`
-	ImageOverrides  map[string]string `json:"imageOverridesi"`
-	ProxyConfig     map[string]string `json:"proxyConfigi"`
+	ImageOverrides  map[string]string `json:"imageOverrides"`
+	ProxyConfig     map[string]string `json:"proxyConfig"`
 }
 
 type UserArgs struct {
