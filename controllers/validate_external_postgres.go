@@ -2,11 +2,26 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// Status condition reported on the Search CR for external PostgreSQL.
+const (
+	CONDITION_EXTERNAL_DB            = "ExternalDatabaseReady"
+	reasonExternalDBValidationFailed = "ExternalDatabaseValidationFailed"
 )
 
 // Keys of the customer-provided external PostgreSQL Secret referenced by
@@ -75,8 +90,8 @@ func externalDBSecretValue(secret *corev1.Secret, key string) string {
 // and returns its contents. Errors name only the offending Secret keys, never
 // their values, so they are safe to surface in logs and CR status.
 //
-// This performs structural validation only. Connecting to the database and
-// checking the server version (PostgreSQL >= 16) is handled in a later PR.
+// This performs structural validation only. Use checkExternalPostgresVersion
+// to validate connectivity and the server version.
 func parseExternalDBSecret(secret *corev1.Secret) (*ExternalDBConfig, error) {
 	if secret == nil {
 		return nil, fmt.Errorf("external database secret is nil")
@@ -132,4 +147,117 @@ func parseExternalDBSecret(secret *corev1.Secret) (*ExternalDBConfig, error) {
 	}
 
 	return config, nil
+}
+
+const minimumExternalPostgresVersion = 160000
+
+// checkExternalPostgresVersion checks the server version as the writer and verifies that the reader can connect.
+func checkExternalPostgresVersion(ctx context.Context, db *ExternalDBConfig) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	port, err := strconv.Atoi(db.Port)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("invalid external PostgreSQL port")
+	}
+
+	endpoint := url.URL{
+		Scheme:   "postgresql",
+		Host:     net.JoinHostPort(db.Host, strconv.Itoa(port)),
+		RawQuery: "sslmode=require",
+	}
+
+	poolConfig, err := pgxpool.ParseConfig(endpoint.String())
+	if err != nil {
+		return errors.New("could not parse external PostgreSQL connection settings")
+	}
+
+	connConfig := poolConfig.ConnConfig
+	connConfig.Database = db.Database
+	connConfig.User = db.WriterUser
+	connConfig.Password = db.WriterPassword
+
+	conn, err := pgx.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		return errors.New("could not connect to external PostgreSQL with writer credentials")
+	}
+	defer func() {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), time.Second)
+		defer cancelClose()
+		_ = conn.Close(closeCtx)
+	}()
+
+	var version int
+	if err := conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::integer").
+		Scan(&version); err != nil {
+		return errors.New("could not read external PostgreSQL server version")
+	}
+
+	if err := validateExternalPostgresVersion(version); err != nil {
+		return err
+	}
+
+	readerConfig := connConfig.Copy()
+	readerConfig.User = db.ReaderUser
+	readerConfig.Password = db.ReaderPassword
+
+	readerConn, err := pgx.ConnectConfig(ctx, readerConfig)
+	if err != nil {
+		return errors.New("could not connect to external PostgreSQL with reader credentials")
+	}
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), time.Second)
+	defer cancelClose()
+	_ = readerConn.Close(closeCtx)
+
+	return nil
+}
+
+func validateExternalPostgresVersion(version int) error {
+	if version < minimumExternalPostgresVersion {
+		return fmt.Errorf(
+			"external PostgreSQL must be version 16 or later (server_version_num: %d)",
+			version,
+		)
+	}
+	return nil
+}
+
+// reportExternalDBStatus reports external PostgreSQL validation results on the Search CR.
+func (r *SearchReconciler) reportExternalDBStatus(ctx context.Context, instance *searchv1alpha1.Search,
+	db *ExternalDBConfig, validationErr error) {
+	if validationErr != nil {
+		r.updateStatusCondition(ctx, instance, metav1.Condition{
+			Type:               CONDITION_EXTERNAL_DB,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonExternalDBValidationFailed,
+			Message:            "Failed to validate external PostgreSQL. " + validationErr.Error(),
+			LastTransitionTime: metav1.Now(),
+		})
+		return
+	}
+
+	if db != nil {
+		r.updateStatusCondition(ctx, instance, metav1.Condition{
+			Type:               CONDITION_EXTERNAL_DB,
+			Status:             metav1.ConditionTrue,
+			Reason:             "None",
+			Message:            "External PostgreSQL validation succeeded.",
+			LastTransitionTime: metav1.Now(),
+		})
+		return
+	}
+
+	// External PostgreSQL is not configured. Remove the condition if an earlier reconcile set it.
+	for index, condition := range instance.Status.Conditions {
+		if condition.Type != CONDITION_EXTERNAL_DB {
+			continue
+		}
+		instance.Status.Conditions = append(instance.Status.Conditions[:index],
+			instance.Status.Conditions[index+1:]...)
+		if err := r.commitSearchCRInstanceState(ctx, instance); err != nil {
+			log.Error(err, "Failed to remove the ExternalDatabaseReady status condition.")
+		}
+		return
+	}
 }
