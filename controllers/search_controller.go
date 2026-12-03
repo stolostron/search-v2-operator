@@ -144,7 +144,6 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			log.Info("Persistent Volume Claim is not ready yet, retrying in 10 seconds")
 			return ctrl.Result{
 				RequeueAfter: 10 * time.Second,
-				Requeue:      true,
 			}, nil
 		}
 	}
