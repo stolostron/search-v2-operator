@@ -4,6 +4,7 @@ package controllers
 import (
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"testing"
 
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
@@ -75,7 +76,7 @@ func TestPostgresConfigmapWithStatementTimeout(t *testing.T) {
 	assert.Contains(t, postgresConf, "statement_timeout = '60000")
 
 	// Verify other expected settings are still present
-		expectedSettings := []string{
+	expectedSettings := []string{
 		"ssl = 'on'",
 		"ssl_cert_file = '/sslcert/tls.crt'",
 		"ssl_key_file = '/sslcert/tls.key'",
@@ -208,4 +209,71 @@ func TestPostgresConfigmapHash(t *testing.T) {
 	returnedHash := postgresConfigHash(data)
 
 	assert.Equal(t, expectedHash, returnedHash)
+}
+
+func TestPostgresConfigmapPublishesSQLAndScriptFiles(t *testing.T) {
+	r := &SearchReconciler{Scheme: testScheme()}
+	instance := &searchv1alpha1.Search{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      OperatorName,
+			Namespace: "test-namespace",
+		},
+	}
+
+	cm := r.PostgresConfigmap(instance, PostgresTLSConfig{})
+
+	assert.Equal(t, postgresSchemaSQL, cm.Data["schema.sql"])
+	assert.Equal(t, postgresFunctionsAndTriggersSQL, cm.Data["postgresql.sql"])
+	assert.Equal(t, postgresPreStartScript, cm.Data["postgresql-pre-start.sh"])
+
+	assert.Contains(t, cm.Data["schema.sql"], "CREATE SCHEMA IF NOT EXISTS search")
+	assert.Contains(t, cm.Data["schema.sql"], "CREATE TABLE IF NOT EXISTS search.resources")
+	assert.Contains(t, cm.Data["schema.sql"], "CREATE TABLE IF NOT EXISTS search.edges")
+
+	assert.Contains(t, cm.Data["postgresql.sql"], "CREATE OR REPLACE FUNCTION search.intercluster_edges()")
+	assert.Contains(t, cm.Data["postgresql.sql"], "CREATE OR REPLACE FUNCTION search.notify_resources_change()")
+
+	assert.Contains(t, cm.Data["postgresql-pre-start.sh"], "#!/bin/bash")
+	assert.Contains(t, cm.Data["postgresql-pre-start.sh"], "PG_VERSION mismatch")
+
+	startScript := cm.Data["postgresql-start.sh"]
+	assert.NotContains(t, startScript, "__WORK_MEM__")
+	assert.Contains(t, startScript, "ALTER ROLE searchuser set work_mem='"+default_WORK_MEM+"'")
+}
+
+func TestPostgresConfigmapStartScriptOrder(t *testing.T) {
+	r := &SearchReconciler{Scheme: testScheme()}
+	instance := &searchv1alpha1.Search{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      OperatorName,
+			Namespace: "test-namespace",
+		},
+	}
+
+	startScript := r.PostgresConfigmap(instance, PostgresTLSConfig{}).Data["postgresql-start.sh"]
+
+	steps := []string{
+		"psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/schema.sql",
+		"psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/postgresql.sql",
+		"ALTER ROLE searchuser set work_mem=",
+		"CREATE ROLE search_api_ro WITH LOGIN PASSWORD",
+		"GRANT USAGE ON SCHEMA search TO search_api_ro, search_mcp_ro;",
+	}
+
+	previous := -1
+	for _, step := range steps {
+		at := strings.Index(startScript, step)
+		if !assert.Greater(t, at, previous, "out of order or missing: %s", step) {
+			return
+		}
+		previous = at
+	}
+
+	assert.NotContains(t, startScript, "--single-transaction")
+	assert.NotContains(t, startScript, "ON_ERROR_STOP")
+
+	assert.Contains(t, startScript, "psql -d search -U postgres")
+	assert.Contains(t, startScript, `-v "READONLY_API_PASSWORD=$READONLY_API_PASSWORD"`)
+	assert.Contains(t, startScript, `-v "READONLY_MCP_PASSWORD=$READONLY_MCP_PASSWORD"`)
+	assert.Contains(t, startScript, "ALTER DEFAULT PRIVILEGES IN SCHEMA search GRANT SELECT ON TABLES TO search_api_ro, search_mcp_ro;")
 }
