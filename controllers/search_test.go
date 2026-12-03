@@ -187,7 +187,9 @@ func TestSearch_controller(t *testing.T) {
 	}
 
 	verifyConfigmapDataContent(t, configmap3, "postgresql.conf", "ssl = 'on'")
-	verifyConfigmapDataContent(t, configmap3, "postgresql-start.sh", "CREATE SCHEMA IF NOT EXISTS search")
+	verifyConfigmapDataContent(t, configmap3, "schema.sql", "CREATE SCHEMA IF NOT EXISTS search")
+	verifyConfigmapDataContent(t, configmap3, "postgresql-start.sh",
+		"psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/schema.sql")
 	verifyConfigmapDataContent(t, configmap3, "custom-postgresql.conf", "# Customizations appended to postgresql.conf")
 
 	// The "search" ClusterRole and its shared ServiceAccount have been removed.
