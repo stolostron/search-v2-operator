@@ -152,14 +152,10 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	if instance.Spec.DBStorage.StorageClassName != "" && !r.isPVCPresent(ctx, instance) {
-
-		pvcConfigured := r.configurePVC(ctx, instance)
-		if !pvcConfigured {
+	if instance.Spec.DBStorage.StorageClassName != "" {
+		if err := r.createPVC(ctx, instance); err != nil {
 			log.Info("Persistent Volume Claim is not ready yet, retrying in 10 seconds")
-			return ctrl.Result{
-				RequeueAfter: 10 * time.Second,
-			}, nil
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 	}
 	result, err := r.createSearchServiceAccount(ctx, r.SearchAPIServiceAccount(instance))
