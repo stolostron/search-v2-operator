@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stolostron/search-v2-operator/controllers/postgres"
+
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -222,8 +224,8 @@ func TestPostgresConfigmapPublishesSQLAndScriptFiles(t *testing.T) {
 
 	cm := r.PostgresConfigmap(instance, PostgresTLSConfig{})
 
-	assert.Equal(t, postgresSchemaSQL, cm.Data["schema.sql"])
-	assert.Equal(t, postgresFunctionsAndTriggersSQL, cm.Data["postgresql.sql"])
+	assert.Equal(t, postgres.SchemaSQL, cm.Data["schema.sql"])
+	assert.Equal(t, postgres.FunctionsAndTriggersSQL, cm.Data["postgresql.sql"])
 	assert.Equal(t, postgresPreStartScript, cm.Data["postgresql-pre-start.sh"])
 
 	assert.Contains(t, cm.Data["schema.sql"], "CREATE SCHEMA IF NOT EXISTS search")

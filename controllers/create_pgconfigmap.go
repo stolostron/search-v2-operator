@@ -8,17 +8,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/stolostron/search-v2-operator/controllers/postgres"
+
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
-
-//go:embed postgres/schema.sql
-var postgresSchemaSQL string
-
-//go:embed postgres/functions_and_triggers.sql
-var postgresFunctionsAndTriggersSQL string
 
 //go:embed postgres/postgresql-pre-start.sh
 var postgresPreStartScript string
@@ -82,8 +78,8 @@ logging_collector = 'false'`, pgTLS.SSLMinProtocolVersion, pgTLS.SSLCiphers)
 
 	// Publish initialization SQL and startup scripts in the ConfigMap.
 	data["postgresql-pre-start.sh"] = postgresPreStartScript
-	data["schema.sql"] = postgresSchemaSQL
-	data["postgresql.sql"] = postgresFunctionsAndTriggersSQL
+	data["schema.sql"] = postgres.SchemaSQL
+	data["postgresql.sql"] = postgres.FunctionsAndTriggersSQL
 
 	// Render the startup script with the configured work_mem.
 	data["postgresql-start.sh"] = strings.ReplaceAll(postgresStartScript, "__WORK_MEM__", work_mem)
