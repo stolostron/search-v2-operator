@@ -1026,7 +1026,8 @@ func TestReconcileRetriesTransientPVCGetError(t *testing.T) {
 	pvcGets := 0
 	flakyClient := interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && key == pvcKey {
+			metadata, ok := obj.(*metav1.PartialObjectMetadata)
+			if ok && metadata.GroupVersionKind() == corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim") && key == pvcKey {
 				pvcGets++
 				if pvcGets == 1 {
 					return errors.NewTooManyRequests("simulated transient PVC GET failure", 1)
@@ -1086,7 +1087,9 @@ func TestCreateServiceMonitorReturnsTransientGetError(t *testing.T) {
 	getFailure := errors.NewTooManyRequests("simulated transient ServiceMonitor GET failure", 1)
 	r := &SearchReconciler{Client: interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*monitorv1.ServiceMonitor); ok && key == (client.ObjectKeyFromObject(monitor)) {
+			metadata, ok := obj.(*metav1.PartialObjectMetadata)
+			if ok && metadata.GroupVersionKind() == monitorv1.SchemeGroupVersion.WithKind("ServiceMonitor") &&
+				key == client.ObjectKeyFromObject(monitor) {
 				return getFailure
 			}
 			return c.Get(ctx, key, obj, opts...)
