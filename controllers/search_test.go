@@ -686,8 +686,7 @@ func TestSearch_controller_DBConfig(t *testing.T) {
 	}
 
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl = 'on'")
-	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='64MB'")
-
+	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 	//check for created search-postgres deployment
 	dep := &appsv1.Deployment{}
 	err = cl.Get(context.TODO(), types.NamespacedName{
@@ -898,7 +897,7 @@ func TestSearch_controller_DBConfigAndEnvOverlap(t *testing.T) {
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl = 'on'")
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl_ciphers = '")
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl_min_protocol_version = '")
-	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='33MB'")
+	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 
 	//check for created search-postgres deployment
 	dep1 := &appsv1.Deployment{}

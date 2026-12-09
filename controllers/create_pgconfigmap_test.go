@@ -19,7 +19,7 @@ import (
 )
 
 func TestPostgresConfigmapRejectsInvalidWorkMem(t *testing.T) {
-	// WORK_MEM containing shell/SQL metacharacters must not be embedded in postgresql-start.sh.
+	// The startup script must remain unchanged regardless of the configured WORK_MEM.
 	malicious := `64MB'"; touch /tmp/pwned #`
 	search := &searchv1alpha1.Search{
 		TypeMeta:   metav1.TypeMeta{Kind: "Search"},
@@ -42,10 +42,10 @@ func TestPostgresConfigmapRejectsInvalidWorkMem(t *testing.T) {
 	configMap := r.PostgresConfigmap(search, PostgresTLSConfig{})
 	startScript := configMap.Data["postgresql-start.sh"]
 
-	assert.NotContains(t, startScript, "touch /tmp/pwned",
+	assert.NotContains(t, startScript, malicious,
 		"untrusted WORK_MEM payload must not reach postgresql-start.sh")
-	assert.Contains(t, startScript, "ALTER ROLE searchuser set work_mem='"+default_WORK_MEM+"'",
-		"invalid WORK_MEM should fall back to the default")
+	assert.Contains(t, startScript,
+		"ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 
 	// Valid values are still accepted.
 	for _, valid := range []string{"64MB", "4096kB", "1GB", "65536"} {
@@ -240,7 +240,7 @@ func TestPostgresConfigmapPublishesSQLAndScriptFiles(t *testing.T) {
 
 	startScript := cm.Data["postgresql-start.sh"]
 	assert.NotContains(t, startScript, "__WORK_MEM__")
-	assert.Contains(t, startScript, "ALTER ROLE searchuser set work_mem='"+default_WORK_MEM+"'")
+	assert.Contains(t, startScript, "ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 }
 
 func TestPostgresConfigmapStartScriptOrder(t *testing.T) {

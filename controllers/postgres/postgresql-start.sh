@@ -5,8 +5,8 @@
 psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/schema.sql
 psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/postgresql.sql
 
-# Configure work_mem using the value supplied by the operator.
-psql -d search -U searchuser -c "ALTER ROLE searchuser set work_mem='__WORK_MEM__'"
+# Configure work_mem using the environment variable.
+psql -d search -U searchuser -c "ALTER ROLE searchuser set work_mem='$WORK_MEM'"
 
 # Provision read-only roles for search-v2-api and search-mcp-server.
 # Passwords are supplied via environment variables from the readonly Secrets.

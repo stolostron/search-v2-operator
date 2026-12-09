@@ -2,7 +2,6 @@
 package controllers
 
 import (
-	"context"
 	"crypto/sha256"
 	_ "embed"
 	"fmt"
@@ -35,7 +34,6 @@ func (r *SearchReconciler) PostgresConfigmap(instance *searchv1alpha1.Search, pg
 		},
 	}
 
-	work_mem := r.GetDBConfigFromSearchCR(context.TODO(), instance, "WORK_MEM")
 	data := map[string]string{}
 	data["custom-postgresql.conf"] = `# Customizations appended to postgresql.conf.
 `
@@ -80,10 +78,7 @@ logging_collector = 'false'`, pgTLS.SSLMinProtocolVersion, pgTLS.SSLCiphers)
 	data["postgresql-pre-start.sh"] = postgresPreStartScript
 	data["schema.sql"] = postgres.SchemaSQL
 	data["postgresql.sql"] = postgres.FunctionsAndTriggersSQL
-
-	// Render the startup script with the configured work_mem.
-	data["postgresql-start.sh"] = strings.ReplaceAll(postgresStartScript, "__WORK_MEM__", work_mem)
-
+	data["postgresql-start.sh"] = postgresStartScript
 	cm.Data = data
 	log.V(2).Info("Postgres configmap data populated")
 
