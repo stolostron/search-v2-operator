@@ -115,7 +115,11 @@ func (r *SearchReconciler) createServiceMonitor(ctx context.Context,
 		Name:      smonitor.Name,
 		Namespace: smonitor.Namespace,
 	}, found)
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil {
+		if !errors.IsNotFound(err) {
+			return &reconcile.Result{}, err
+		}
+
 		err := r.Create(ctx, smonitor)
 		if err != nil {
 			log.Error(err, "Could not create servicemonitor "+smonitor.Name)
