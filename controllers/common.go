@@ -923,7 +923,8 @@ func setExternalPostgresEnv(
 	return append(env,
 		newEnvVar("DB_HOST", db.Host),
 		newEnvVar("DB_PORT", db.Port),
-		newEnvVar("DB_NAME", db.Database),
+		// Escape dollar signs to prevent Kubernetes environment variable expansion.
+		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
 		newSecretEnvVar("DB_USER", userKey, secretName),
 		newSecretEnvVar("DB_PASS", passwordKey, secretName),
 	)

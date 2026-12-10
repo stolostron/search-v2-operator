@@ -1752,3 +1752,41 @@ func TestExternalPostgresDeploymentEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		database string
+		expected string
+	}{
+		{"plain name", "search", "search"},
+		{"single dollar", "search$archive", "search$$archive"},
+		{"double dollar", "search$$archive", "search$$$$archive"},
+		{"variable reference", "search$(DB_HOST)", "search$$(DB_HOST)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &ExternalDBConfig{
+				Host:     "external-postgres",
+				Port:     "5432",
+				Database: tc.database,
+			}
+
+			env := setExternalPostgresEnv(
+				nil, db, "external-pg",
+				externalDBWriterUserKey,
+				externalDBWriterPasswordKey,
+			)
+
+			count := 0
+			for _, entry := range env {
+				if entry.Name == "DB_NAME" {
+					count++
+					assert.Equal(t, tc.expected, entry.Value)
+					assert.Nil(t, entry.ValueFrom)
+				}
+			}
+
+			assert.Equal(t, 1, count, "DB_NAME should appear exactly once")
+		})
+	}
+}
