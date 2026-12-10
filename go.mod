@@ -3,7 +3,7 @@ module github.com/stolostron/search-v2-operator
 go 1.27.0
 
 require (
-	github.com/cloudflare/cfssl v1.6.5
+	github.com/cloudflare/cfssl v1.7.2
 	github.com/openshift/api v0.0.0-20261207105703-485a6b53d986
 	github.com/openshift/controller-runtime-common v0.0.0-20260213175913-767fef058eca
 	github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring v0.74.0
