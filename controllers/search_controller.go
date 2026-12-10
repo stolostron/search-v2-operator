@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -54,6 +55,14 @@ type SearchReconciler struct {
 	Scheme        *runtime.Scheme
 	context       context.Context
 	DynamicClient dynamic.Interface
+
+	// APIReader bypasses the Secret cache, which strips credential data.
+	APIReader client.Reader
+
+	externalDBCache externalDBValidationCache
+
+	// Optional connection validator for unit tests.
+	validateExternalDBConn func(context.Context, *ExternalDBConfig) error
 }
 
 const (
@@ -308,15 +317,21 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(err, "Collector Deployment  setup failed")
 		return *result, err
 	}
-	result, err = r.createOrUpdateDeployment(ctx, r.IndexerDeployment(instance, tlsEnvVars))
-	if result != nil {
-		log.Error(err, "Indexer Deployment  setup failed")
-		return *result, err
-	}
-	result, err = r.createOrUpdateDeployment(ctx, r.APIDeployment(instance, tlsEnvVars))
-	if result != nil {
-		log.Error(err, "API Deployment  setup failed")
-		return *result, err
+	externalDB, externalDBErr := r.validateExternalPostgres(ctx, instance)
+	r.reportExternalDBStatus(ctx, instance, externalDB, externalDBErr)
+	if externalDBErr != nil {
+		log.Error(externalDBErr, "External PostgreSQL validation failed; skipping Search database switch")
+	} else {
+		result, err = r.createOrUpdateDeployment(ctx, r.IndexerDeployment(instance, tlsEnvVars, externalDB))
+		if result != nil {
+			log.Error(err, "Indexer Deployment  setup failed")
+			return *result, err
+		}
+		result, err = r.createOrUpdateDeployment(ctx, r.APIDeployment(instance, tlsEnvVars, externalDB))
+		if result != nil {
+			log.Error(err, "API Deployment  setup failed")
+			return *result, err
+		}
 	}
 	result, err = r.reconcileNetworkPolicies(ctx, instance)
 	if result != nil {
@@ -408,8 +423,99 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(err, "Failed to delete legacy ServiceAccount", "name", "search-serviceaccount")
 		return ctrl.Result{}, err
 	}
-
+	if externalDBErr != nil {
+		return ctrl.Result{}, externalDBErr
+	}
 	return ctrl.Result{}, nil
+}
+
+func (r *SearchReconciler) validateExternalPostgres(
+	ctx context.Context, instance *searchv1alpha1.Search,
+) (*ExternalDBConfig, error) {
+	secretName := instance.Spec.ExternalDBInstance
+	if secretName == "" {
+		r.externalDBCache.clear()
+		return nil, nil
+	}
+
+	// Never fall back to the cached client for external DB Secrets.
+	if r.APIReader == nil {
+		r.externalDBCache.clear()
+		return nil, fmt.Errorf(
+			"cannot read the external PostgreSQL Secret: no uncached reader is configured")
+	}
+
+	key := types.NamespacedName{
+		Namespace: instance.Namespace,
+		Name:      secretName,
+	}
+	secret := &corev1.Secret{}
+	if err := r.APIReader.Get(ctx, key, secret); err != nil {
+		r.externalDBCache.clear()
+		return nil, fmt.Errorf("get external PostgreSQL Secret %s: %w", key, err)
+	}
+
+	// Deployments need the parsed config even on a cache hit.
+	db, err := parseExternalDBSecret(secret)
+	if err != nil {
+		r.externalDBCache.clear()
+		return nil, err
+	}
+
+	identity := externalDBSecretIdentity{
+		namespace:       secret.Namespace,
+		name:            secret.Name,
+		uid:             secret.UID,
+		resourceVersion: secret.ResourceVersion,
+	}
+
+	if r.externalDBCache.valid(identity, time.Now()) {
+		return db, nil
+	}
+
+	if err := r.checkExternalDBConnection(ctx, db); err != nil {
+		r.externalDBCache.clear()
+		return nil, err
+	}
+
+	r.externalDBCache.record(identity, time.Now())
+	return db, nil
+}
+
+// mapExternalDBSecret enqueues Search CRs referencing the given Secret.
+// Customer-owned Secrets are not covered by the owner-based watch.
+func (r *SearchReconciler) mapExternalDBSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetName() == "" {
+		return nil
+	}
+
+	searchList := &searchv1alpha1.SearchList{}
+	if err := r.List(ctx, searchList, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.Error(err, "Failed to list Search CRs while mapping an external PostgreSQL Secret")
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for _, instance := range searchList.Items {
+		if instance.Spec.ExternalDBInstance != obj.GetName() {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Name:      instance.Name,
+				Namespace: instance.Namespace,
+			},
+		})
+	}
+	return requests
+}
+
+// checkExternalDBConnection supports a connection validator override for testing.
+func (r *SearchReconciler) checkExternalDBConnection(ctx context.Context, db *ExternalDBConfig) error {
+	if r.validateExternalDBConn != nil {
+		return r.validateExternalDBConn(ctx, db)
+	}
+	return checkExternalPostgresVersion(ctx, db)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -451,6 +557,8 @@ func (r *SearchReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&searchv1alpha1.Search{}, handler.OnlyControllerOwner()), builder.WithPredicates(pred)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(),
 			&searchv1alpha1.Search{}, handler.OnlyControllerOwner()), builder.WithPredicates(pred)).
+		// Watch customer-owned external PostgreSQL Secrets without owner references.
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapExternalDBSecret)).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(),
 			&searchv1alpha1.Search{}, handler.OnlyControllerOwner()), builder.WithPredicates(networkPolicyPred)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(

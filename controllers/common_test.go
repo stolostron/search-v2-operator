@@ -339,7 +339,7 @@ func TestIndexerWorkloadIdentityContract(t *testing.T) {
 	}
 
 	// IndexerDeployment ServiceAccountName must reference the indexer SA.
-	deploy := r.IndexerDeployment(instance, nil)
+	deploy := r.IndexerDeployment(instance, nil, nil)
 	if deploy.Spec.Template.Spec.ServiceAccountName != getIndexerServiceAccountName() {
 		t.Errorf("IndexerDeployment ServiceAccountName = %q; want %q",
 			deploy.Spec.Template.Spec.ServiceAccountName, getIndexerServiceAccountName())
@@ -1668,4 +1668,125 @@ func TestGetPrometheusAlertMaxIndexerCountOver30m(t *testing.T) {
 	// Test case: Annotation overrides default value from env var
 	search.Annotations = map[string]string{AnnotationPrometheusAlertMaxIndexerCountOver30m: "8000"}
 	assert.Equal(t, "8000", getPrometheusAlertMaxIndexerCountOver30m(search))
+}
+
+func TestExternalPostgresDeploymentEnv(t *testing.T) {
+	const secretName = "search-external-pg"
+
+	instance := &searchv1alpha1.Search{
+		ObjectMeta: metav1.ObjectMeta{Name: OperatorName, Namespace: "test-ns"},
+	}
+	instance.Spec.ExternalDBInstance = secretName
+
+	// Simulate an existing Search CR override.
+	instance.Spec.Deployments.Indexer.Env = []corev1.EnvVar{
+		{Name: "DB_HOST", Value: "old-postgres"},
+	}
+	instance.Spec.Deployments.QueryAPI.Env = []corev1.EnvVar{
+		{Name: "DB_HOST", Value: "old-postgres"},
+	}
+
+	db := &ExternalDBConfig{
+		Host:     "external-postgres.search-external-pg-test",
+		Port:     "6432",
+		Database: "searchtest",
+	}
+
+	r := &SearchReconciler{Scheme: testScheme()}
+	indexer := r.IndexerDeployment(instance, nil, db)
+	api := r.APIDeployment(instance, nil, db)
+	internalIndexer := r.IndexerDeployment(instance, nil, nil)
+	// SQL is embedded in the indexer and no longer needs to be mounted.
+	for _, pod := range []corev1.PodSpec{
+		indexer.Spec.Template.Spec,
+		internalIndexer.Spec.Template.Spec,
+	} {
+		for _, volume := range pod.Volumes {
+			assert.NotEqual(t, "postgres-init", volume.Name)
+		}
+		for _, mount := range pod.Containers[0].VolumeMounts {
+			assert.NotEqual(t, "postgres-init", mount.Name)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		env         []corev1.EnvVar
+		userKey     string
+		passwordKey string
+	}{
+		{"indexer", indexer.Spec.Template.Spec.Containers[0].Env, "writer-user", "writer-password"},
+		{"api", api.Spec.Template.Spec.Containers[0].Env, "reader-user", "reader-password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantValues := map[string]string{
+				"DB_HOST": db.Host,
+				"DB_PORT": db.Port,
+				"DB_NAME": db.Database,
+			}
+			wantKeys := map[string]string{
+				"DB_USER": tc.userKey,
+				"DB_PASS": tc.passwordKey,
+			}
+			counts := make(map[string]int)
+			for _, env := range tc.env {
+				counts[env.Name]++
+
+				if want, ok := wantValues[env.Name]; ok {
+					assert.Equal(t, want, env.Value, env.Name)
+					assert.Nil(t, env.ValueFrom, env.Name)
+				}
+				if wantKey, ok := wantKeys[env.Name]; ok {
+					if env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil {
+						t.Fatalf("%s is missing its Secret reference", env.Name)
+					}
+					assert.Equal(t, secretName, env.ValueFrom.SecretKeyRef.Name)
+					assert.Equal(t, wantKey, env.ValueFrom.SecretKeyRef.Key)
+					assert.Empty(t, env.Value, env.Name)
+				}
+			}
+
+			for _, name := range []string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"} {
+				assert.Equal(t, 1, counts[name], "%s should appear exactly once", name)
+			}
+		})
+	}
+}
+
+func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		database string
+		expected string
+	}{
+		{"plain name", "search", "search"},
+		{"single dollar", "search$archive", "search$$archive"},
+		{"double dollar", "search$$archive", "search$$$$archive"},
+		{"variable reference", "search$(DB_HOST)", "search$$(DB_HOST)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &ExternalDBConfig{
+				Host:     "external-postgres",
+				Port:     "5432",
+				Database: tc.database,
+			}
+
+			env := setExternalPostgresEnv(
+				nil, db, "external-pg",
+				externalDBWriterUserKey,
+				externalDBWriterPasswordKey,
+			)
+
+			count := 0
+			for _, entry := range env {
+				if entry.Name == "DB_NAME" {
+					count++
+					assert.Equal(t, tc.expected, entry.Value)
+					assert.Nil(t, entry.ValueFrom)
+				}
+			}
+
+			assert.Equal(t, 1, count, "DB_NAME should appear exactly once")
+		})
+	}
 }
