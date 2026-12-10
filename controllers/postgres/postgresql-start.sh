@@ -1,8 +1,8 @@
 # Copyright Contributors to the Open Cluster Management project
 
 # Initialize the schema before creating functions and triggers.
-# Keep psql's default autocommit and continue-on-error behavior.
-psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/schema.sql
+# Preserve autocommit and stop on schema initialization errors.
+psql -d search -U searchuser -v ON_ERROR_STOP=1 -f /opt/app-root/src/postgresql-start/schema.sql
 psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/postgresql.sql
 
 # Configure work_mem using the environment variable.

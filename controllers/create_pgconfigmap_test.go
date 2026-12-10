@@ -255,7 +255,7 @@ func TestPostgresConfigmapStartScriptOrder(t *testing.T) {
 	startScript := r.PostgresConfigmap(instance, PostgresTLSConfig{}).Data["postgresql-start.sh"]
 
 	steps := []string{
-		"psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/schema.sql",
+		"psql -d search -U searchuser -v ON_ERROR_STOP=1 -f /opt/app-root/src/postgresql-start/schema.sql",
 		"psql -d search -U searchuser -f /opt/app-root/src/postgresql-start/postgresql.sql",
 		"ALTER ROLE searchuser set work_mem=",
 		"CREATE ROLE search_api_ro WITH LOGIN PASSWORD",
@@ -272,7 +272,7 @@ func TestPostgresConfigmapStartScriptOrder(t *testing.T) {
 	}
 
 	assert.NotContains(t, startScript, "--single-transaction")
-	assert.NotContains(t, startScript, "ON_ERROR_STOP")
+	assert.Equal(t, 1, strings.Count(startScript, "ON_ERROR_STOP"))
 
 	assert.Contains(t, startScript, "psql -d search -U postgres")
 	assert.Contains(t, startScript, `-v "READONLY_API_PASSWORD=$READONLY_API_PASSWORD"`)
