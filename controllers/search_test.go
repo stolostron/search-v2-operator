@@ -11,8 +11,10 @@ import (
 
 	monitorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -22,7 +24,9 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // Verifies that the expected volume is contained within the list of given volumes from a deployment.
@@ -1002,4 +1006,99 @@ func TestCreateUpdateRoles_UpdatesExistingClusterRole(t *testing.T) {
 	if !equality.Semantic.DeepEqual(updated.Rules, desired.Rules) {
 		t.Errorf("ClusterRole rules after update do not match desired:\ngot:  %+v\nwant: %+v", updated.Rules, desired.Rules)
 	}
+}
+
+func TestReconcileRetriesTransientPVCGetError(t *testing.T) {
+	ctx := context.Background()
+	search := newSearchInstance()
+	search.Spec.DBStorage.StorageClassName = "test-storage-class"
+	s := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(s))
+	require.NoError(t, appsv1.AddToScheme(s))
+	require.NoError(t, networkingv1.AddToScheme(s))
+	require.NoError(t, rbacv1.AddToScheme(s))
+	require.NoError(t, searchv1alpha1.AddToScheme(s))
+	require.NoError(t, addonv1alpha1.AddToScheme(s))
+	require.NoError(t, monitorv1.AddToScheme(s))
+
+	base := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(search).WithObjects(search).Build()
+	pvcKey := types.NamespacedName{Name: getPVCName(search.Spec.DBStorage.StorageClassName), Namespace: search.Namespace}
+	pvcGets := 0
+	flakyClient := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			metadata, ok := obj.(*metav1.PartialObjectMetadata)
+			if ok && metadata.GroupVersionKind() == corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim") && key == pvcKey {
+				pvcGets++
+				if pvcGets == 1 {
+					return errors.NewTooManyRequests("simulated transient PVC GET failure", 1)
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &SearchReconciler{Client: flakyClient, Scheme: s, DynamicClient: fakeDynClient()}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: OperatorName, Namespace: search.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Second, result.RequeueAfter)
+	require.Equal(t, 1, pvcGets)
+	err = base.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{})
+	require.True(t, errors.IsNotFound(err), "PVC must not be created when its GET fails: %v", err)
+	err = base.Get(ctx, types.NamespacedName{Name: "search-postgres", Namespace: search.Namespace}, &appsv1.Deployment{})
+	require.True(t, errors.IsNotFound(err), "Postgres must not be deployed when the PVC GET fails: %v", err)
+
+	// The scheduled retry must check again and create the missing PVC.
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 2, pvcGets)
+	require.NoError(t, base.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{}))
+}
+
+func TestCreateSearchServiceAccountReturnsTransientGetError(t *testing.T) {
+	ctx := context.Background()
+	sa := &corev1.ServiceAccount{}
+	sa.Name, sa.Namespace = "search-api", testNamespace
+	base := fake.NewClientBuilder().Build()
+	getFailure := errors.NewTooManyRequests("simulated transient ServiceAccount GET failure", 1)
+	r := &SearchReconciler{Client: interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ServiceAccount); ok && key == (client.ObjectKeyFromObject(sa)) {
+				return getFailure
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})}
+
+	result, err := r.createSearchServiceAccount(ctx, sa)
+	require.ErrorIs(t, err, getFailure)
+	require.NotNil(t, result)
+	err = base.Get(ctx, client.ObjectKeyFromObject(sa), &corev1.ServiceAccount{})
+	require.True(t, errors.IsNotFound(err), "ServiceAccount must not be created on GET error: %v", err)
+}
+
+func TestCreateServiceMonitorReturnsTransientGetError(t *testing.T) {
+	ctx := context.Background()
+	monitor := &monitorv1.ServiceMonitor{}
+	monitor.Name, monitor.Namespace = "search-api-monitor", testNamespace
+	s := runtime.NewScheme()
+	require.NoError(t, monitorv1.AddToScheme(s))
+	base := fake.NewClientBuilder().WithScheme(s).Build()
+	getFailure := errors.NewTooManyRequests("simulated transient ServiceMonitor GET failure", 1)
+	r := &SearchReconciler{Client: interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			metadata, ok := obj.(*metav1.PartialObjectMetadata)
+			if ok && metadata.GroupVersionKind() == monitorv1.SchemeGroupVersion.WithKind("ServiceMonitor") &&
+				key == client.ObjectKeyFromObject(monitor) {
+				return getFailure
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})}
+
+	result, err := r.createServiceMonitor(ctx, monitor)
+	require.ErrorIs(t, err, getFailure)
+	require.NotNil(t, result)
+	err = base.Get(ctx, client.ObjectKeyFromObject(monitor), &monitorv1.ServiceMonitor{})
+	require.True(t, errors.IsNotFound(err), "ServiceMonitor must not be created on GET error: %v", err)
 }

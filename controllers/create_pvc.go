@@ -9,18 +9,18 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (r *SearchReconciler) configurePVC(ctx context.Context, instance *searchv1alpha1.Search) bool {
-	if err := r.createPVC(ctx, instance); err != nil {
-		return false
-	}
-	return true
-}
-
 func (r *SearchReconciler) createPVC(ctx context.Context, instance *searchv1alpha1.Search) error {
-	pvc := &corev1.PersistentVolumeClaim{}
+	// copy only pvc metadata object in existence check Get to avoid storing entire object in memory
+	pvc := &metav1.PartialObjectMetadata{}
+	pvc.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "",
+		Version: "v1",
+		Kind:    "PersistentVolumeClaim",
+	})
 	pvcName := getPVCName(instance.Spec.DBStorage.StorageClassName)
 	namespace := instance.GetNamespace()
 	storageClass := instance.Spec.DBStorage.StorageClassName
@@ -42,19 +42,6 @@ func (r *SearchReconciler) createPVC(ctx context.Context, instance *searchv1alph
 		return err
 	}
 	return nil
-}
-
-func (r *SearchReconciler) isPVCPresent(ctx context.Context, instance *searchv1alpha1.Search) bool {
-	pvc := &corev1.PersistentVolumeClaim{}
-	namespace := instance.GetNamespace()
-	pvcName := getPVCName(instance.Spec.DBStorage.StorageClassName)
-	resource := client.ObjectKey{Name: pvcName, Namespace: namespace}
-	err := r.Get(ctx, resource, pvc)
-	if err != nil && errors.IsNotFound(err) {
-		return false
-	}
-	return true
-
 }
 
 func NewPVC(pvcName, namespace, storageClass string, storageSize resource.Quantity) *corev1.PersistentVolumeClaim {
