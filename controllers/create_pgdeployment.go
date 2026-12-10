@@ -101,7 +101,7 @@ func (r *SearchReconciler) PGDeployment(instance *searchv1alpha1.Search, configH
 		// if default env vars are not added by the user, add them
 		// These env vars are recognized by the image - refer to
 		// doc: https://github.com/sclorg/postgresql-container/tree/master/13#environment-variables-and-volumes
-		// WORK_MEM - we change the startup script to alter it.
+		// WORK_MEM is consumed by the startup script from the environment.
 		if _, ok := postgresCurrEnvMap[envVar.Name]; !ok {
 			env = append(env, envVar)
 		}

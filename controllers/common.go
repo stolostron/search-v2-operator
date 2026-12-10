@@ -706,9 +706,8 @@ func (r *SearchReconciler) GetDBConfigFromSearchCR(ctx context.Context,
 	return defaultValue
 }
 
-// workMemPattern matches valid PostgreSQL memory-unit values (e.g. "64MB", "4096kB", "1GB", "65536").
-// Any value not matching this pattern is rejected to prevent shell/SQL injection into the
-// generated postgresql-start.sh script.
+// Validate WORK_MEM to prevent SQL injection when the startup script
+// expands the environment variable.
 var workMemPattern = regexp.MustCompile(`^[0-9]+(kB|MB|GB|TB)?$`)
 
 // sanitizeDBConfig validates user-supplied DB config values. Returns the default

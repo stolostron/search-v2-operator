@@ -191,7 +191,9 @@ func TestSearch_controller(t *testing.T) {
 	}
 
 	verifyConfigmapDataContent(t, configmap3, "postgresql.conf", "ssl = 'on'")
-	verifyConfigmapDataContent(t, configmap3, "postgresql-start.sh", "CREATE SCHEMA IF NOT EXISTS search")
+	verifyConfigmapDataContent(t, configmap3, "schema.sql", "CREATE SCHEMA IF NOT EXISTS search")
+	verifyConfigmapDataContent(t, configmap3, "postgresql-start.sh",
+		"psql -d search -U searchuser -v ON_ERROR_STOP=1 -f /opt/app-root/src/postgresql-start/schema.sql")
 	verifyConfigmapDataContent(t, configmap3, "custom-postgresql.conf", "# Customizations appended to postgresql.conf")
 
 	// The "search" ClusterRole and its shared ServiceAccount have been removed.
@@ -688,8 +690,7 @@ func TestSearch_controller_DBConfig(t *testing.T) {
 	}
 
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl = 'on'")
-	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='64MB'")
-
+	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 	//check for created search-postgres deployment
 	dep := &appsv1.Deployment{}
 	err = cl.Get(context.TODO(), types.NamespacedName{
@@ -900,7 +901,7 @@ func TestSearch_controller_DBConfigAndEnvOverlap(t *testing.T) {
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl = 'on'")
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl_ciphers = '")
 	verifyConfigmapDataContent(t, configmap, "postgresql.conf", "ssl_min_protocol_version = '")
-	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='33MB'")
+	verifyConfigmapDataContent(t, configmap, "postgresql-start.sh", "ALTER ROLE searchuser set work_mem='$WORK_MEM'")
 
 	//check for created search-postgres deployment
 	dep1 := &appsv1.Deployment{}
