@@ -3,12 +3,15 @@ package controllers
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +19,7 @@ import (
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Status condition reported on the Search CR for external PostgreSQL.
@@ -42,6 +46,9 @@ const (
 	// Reader credentials are used by search-v2-api. Required.
 	externalDBReaderUserKey     = "reader-user"
 	externalDBReaderPasswordKey = "reader-password" // #nosec G101 - this is a secret key name, not a password
+
+	// Optional PEM CA bundle. Defaults to the system trust store when absent.
+	externalDBCAKey = "ca.crt"
 )
 
 const defaultExternalDBPort = "5432"
@@ -62,6 +69,9 @@ type ExternalDBConfig struct {
 
 	ReaderUser     string
 	ReaderPassword string
+
+	// CACert contains the optional PEM CA bundle.
+	CACert string
 }
 
 // externalDBSecretLookup reads a key from the Secret, preferring Data and falling
@@ -146,7 +156,124 @@ func parseExternalDBSecret(secret *corev1.Secret) (*ExternalDBConfig, error) {
 		}
 	}
 
+	// The CA is optional, but a key the customer did set must be usable. An
+	// explicitly empty or unparseable value is a mistake: silently falling back
+	// to the system trust store would quietly weaken verification.
+	if caPEM, caSet := externalDBSecretLookup(secret, externalDBCAKey); caSet {
+		if _, err := externalDBCertPool(caPEM); err != nil {
+			return nil, fmt.Errorf("external database secret %q has an invalid %q: %w",
+				secret.GetName(), externalDBCAKey, err)
+		}
+		config.CACert = caPEM
+	}
+
 	return config, nil
+}
+
+// externalDBCertPool builds a trust store from a PEM CA bundle. Errors describe
+// the problem without echoing the certificate content.
+func externalDBCertPool(caPEM string) (*x509.CertPool, error) {
+	if strings.TrimSpace(caPEM) == "" {
+		return nil, errors.New("the CA certificate is empty")
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, errors.New("no PEM-encoded certificate could be parsed")
+	}
+	return pool, nil
+}
+
+// externalDBConnConfig builds a verified TLS connection configuration.
+// Uses the system trust store when no custom CA is provided.
+func externalDBConnConfig(db *ExternalDBConfig) (*pgx.ConnConfig, error) {
+	port, err := strconv.Atoi(db.Port)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("invalid external PostgreSQL port")
+	}
+
+	endpoint := url.URL{
+		Scheme:   "postgresql",
+		Host:     net.JoinHostPort(db.Host, strconv.Itoa(port)),
+		RawQuery: "sslmode=verify-full",
+	}
+
+	poolConfig, err := pgxpool.ParseConfig(endpoint.String())
+	if err != nil {
+		return nil, errors.New("could not parse external PostgreSQL connection settings")
+	}
+
+	// A nil RootCAs means the system trust store.
+	var roots *x509.CertPool
+	if db.CACert != "" {
+		roots, err = externalDBCertPool(db.CACert)
+		if err != nil {
+			return nil, fmt.Errorf("invalid external PostgreSQL CA certificate: %w", err)
+		}
+	}
+
+	connConfig := poolConfig.ConnConfig
+	connConfig.Database = db.Database
+	connConfig.TLSConfig = &tls.Config{
+		ServerName: db.Host,
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+	}
+	// Defensive: verify-full yields no fallbacks, so nothing may downgrade.
+	connConfig.Fallbacks = nil
+
+	return connConfig, nil
+}
+
+// externalDBValidationTTL limits reuse of successful validation results.
+const externalDBValidationTTL = 10 * time.Minute
+
+// externalDBSecretIdentity identifies a specific Secret revision
+// using metadata only, without retaining credentials.
+type externalDBSecretIdentity struct {
+	namespace       string
+	name            string
+	uid             types.UID
+	resourceVersion string
+}
+
+// externalDBValidationCache stores the last successful validation.
+// Concurrent cache misses may trigger duplicate connection checks.
+type externalDBValidationCache struct {
+	mu          sync.Mutex
+	identity    externalDBSecretIdentity
+	validatedAt time.Time
+}
+
+// valid reports whether this exact Secret revision validated successfully
+// within the TTL.
+func (c *externalDBValidationCache) valid(id externalDBSecretIdentity, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.identity == (externalDBSecretIdentity{}) || c.identity != id {
+		return false
+	}
+	return now.Sub(c.validatedAt) < externalDBValidationTTL
+}
+
+// record stores a successful validation.
+func (c *externalDBValidationCache) record(id externalDBSecretIdentity, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.identity = id
+	c.validatedAt = now
+}
+
+// clear forgets any cached result, forcing the next reconcile to revalidate.
+// Fields are reset individually because the mutex must not be overwritten.
+func (c *externalDBValidationCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.identity = externalDBSecretIdentity{}
+	c.validatedAt = time.Time{}
 }
 
 const minimumExternalPostgresVersion = 160000
@@ -156,24 +283,10 @@ func checkExternalPostgresVersion(ctx context.Context, db *ExternalDBConfig) err
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	port, err := strconv.Atoi(db.Port)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New("invalid external PostgreSQL port")
-	}
-
-	endpoint := url.URL{
-		Scheme:   "postgresql",
-		Host:     net.JoinHostPort(db.Host, strconv.Itoa(port)),
-		RawQuery: "sslmode=require",
-	}
-
-	poolConfig, err := pgxpool.ParseConfig(endpoint.String())
+	connConfig, err := externalDBConnConfig(db)
 	if err != nil {
-		return errors.New("could not parse external PostgreSQL connection settings")
+		return err
 	}
-
-	connConfig := poolConfig.ConnConfig
-	connConfig.Database = db.Database
 	connConfig.User = db.WriterUser
 	connConfig.Password = db.WriterPassword
 
