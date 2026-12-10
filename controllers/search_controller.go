@@ -153,15 +153,10 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	if instance.Spec.DBStorage.StorageClassName != "" && !r.isPVCPresent(ctx, instance) {
-
-		pvcConfigured := r.configurePVC(ctx, instance)
-		if !pvcConfigured {
+	if instance.Spec.DBStorage.StorageClassName != "" {
+		if err := r.createPVC(ctx, instance); err != nil {
 			log.Info("Persistent Volume Claim is not ready yet, retrying in 10 seconds")
-			return ctrl.Result{
-				RequeueAfter: 10 * time.Second,
-				Requeue:      true,
-			}, nil
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 	}
 	result, err := r.createSearchServiceAccount(ctx, r.SearchAPIServiceAccount(instance))
@@ -239,17 +234,17 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(err, "Merged CollectorConfig setup failed")
 		return *result, err
 	}
-	result, err = r.createSecret(ctx, r.PGSecret(instance))
+	result, err = r.createDatabaseSecret(ctx, r.PGSecret(instance))
 	if result != nil {
 		log.Error(err, "Postgres Secret setup failed")
 		return *result, err
 	}
-	result, err = r.createSecret(ctx, r.APIReadonlySecret(instance))
+	result, err = r.createDatabaseSecret(ctx, r.APIReadonlySecret(instance))
 	if result != nil {
 		log.Error(err, "Postgres API readonly Secret setup failed")
 		return *result, err
 	}
-	result, err = r.createSecret(ctx, r.MCPReadonlySecret(instance))
+	result, err = r.createDatabaseSecret(ctx, r.MCPReadonlySecret(instance))
 	if result != nil {
 		log.Error(err, "Postgres MCP readonly Secret setup failed")
 		return *result, err
