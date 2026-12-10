@@ -20,5 +20,6 @@ func TestInternalPGSecretUnchanged(t *testing.T) {
 	assert.Equal(t, "search-postgres", secret.Name)
 	assert.Equal(t, "searchuser", secret.StringData["database-user"])
 	assert.Equal(t, DBNAME, secret.StringData["database-name"])
+	assert.Contains(t, secret.StringData, "database-password")
 	assert.Empty(t, secret.StringData["database-password"])
 }
