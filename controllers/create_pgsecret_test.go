@@ -2,7 +2,6 @@
 package controllers
 
 import (
-	"strings"
 	"testing"
 
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
@@ -21,5 +20,5 @@ func TestInternalPGSecretUnchanged(t *testing.T) {
 	assert.Equal(t, "search-postgres", secret.Name)
 	assert.Equal(t, "searchuser", secret.StringData["database-user"])
 	assert.Equal(t, DBNAME, secret.StringData["database-name"])
-	assert.Len(t, strings.TrimSpace(secret.StringData["database-password"]), 16)
+	assert.Empty(t, secret.StringData["database-password"])
 }
