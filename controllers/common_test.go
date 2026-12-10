@@ -1233,14 +1233,15 @@ func TestPGDeploymentRejectsInvalidWorkMem(t *testing.T) {
 	r := &SearchReconciler{Client: cl, Scheme: s}
 	dep := r.PGDeployment(search, "testhash")
 
+	count := 0
 	for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
 		if env.Name == "WORK_MEM" {
+			count++
 			assert.Equal(t, default_WORK_MEM, env.Value,
 				"invalid WORK_MEM in deployment env should fall back to default")
-			return
 		}
 	}
-	t.Error("WORK_MEM env var not found in deployment")
+	assert.Equal(t, 1, count, "WORK_MEM should appear exactly once")
 }
 
 // Tests for createOrUpdateConfigMap function
