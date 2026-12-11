@@ -11,7 +11,7 @@ IF (TG_OP = 'UPDATE')
 THEN
   IF coalesce(NEW.data->>'_hostingSubscription','') <> coalesce(OLD.data->>'_hostingSubscription','')
   THEN
-    DELETE FROM search.edges WHERE sourceid=OLD.uid OR destid=OLD.uid AND edgetype='interCluster';
+    DELETE FROM search.edges WHERE (sourceid=OLD.uid OR destid=OLD.uid) AND edgetype='interCluster';
   ELSE
     RETURN NEW;
   END IF;
