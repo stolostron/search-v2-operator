@@ -906,6 +906,8 @@ func searchLabels(labels map[string]string) bool {
 	return ok && value == "search-v2-operator"
 }
 
+// setExternalPostgresEnv places external DB variables before custom
+// environment variables so Kubernetes can expand $(VAR) references.
 func setExternalPostgresEnv(
 	env []corev1.EnvVar,
 	db *ExternalDBConfig,
@@ -920,12 +922,14 @@ func setExternalPostgresEnv(
 		}
 	})
 
-	return append(env,
+	dbEnv := []corev1.EnvVar{
 		newEnvVar("DB_HOST", db.Host),
 		newEnvVar("DB_PORT", db.Port),
 		// Escape dollar signs to prevent Kubernetes environment variable expansion.
 		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
 		newSecretEnvVar("DB_USER", userKey, secretName),
 		newSecretEnvVar("DB_PASS", passwordKey, secretName),
-	)
+	}
+
+	return append(dbEnv, env...)
 }

@@ -1753,6 +1753,62 @@ func TestExternalPostgresDeploymentEnv(t *testing.T) {
 	}
 }
 
+// Verify DB environment variable ordering and prevent custom overrides.
+func TestExternalPostgresEnvPrecedesCustomEnv(t *testing.T) {
+	instance := &searchv1alpha1.Search{
+		ObjectMeta: metav1.ObjectMeta{Name: OperatorName, Namespace: "test-ns"},
+	}
+	instance.Spec.ExternalDBInstance = "search-external-pg"
+
+	customEnv := []corev1.EnvVar{
+		{Name: "DB_HOST", Value: "override-attempt"},
+		{Name: "CUSTOM_DSN", Value: "postgres://$(DB_HOST):$(DB_PORT)"},
+	}
+	instance.Spec.Deployments.Indexer.Env = customEnv
+	instance.Spec.Deployments.QueryAPI.Env = customEnv
+
+	db := &ExternalDBConfig{Host: "external-postgres", Port: "6432", Database: "searchtest"}
+
+	r := &SearchReconciler{Scheme: testScheme()}
+	for _, tc := range []struct {
+		name string
+		env  []corev1.EnvVar
+	}{
+		{"indexer", r.IndexerDeployment(instance, nil, db).Spec.Template.Spec.Containers[0].Env},
+		{"api", r.APIDeployment(instance, nil, db).Spec.Template.Spec.Containers[0].Env},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			customIndex := -1
+			for i, entry := range tc.env {
+				if entry.Name == "CUSTOM_DSN" {
+					customIndex = i
+					break
+				}
+			}
+			if customIndex == -1 {
+				t.Fatal("Expected the custom env var to be preserved")
+			}
+
+			counts := make(map[string]int)
+			for i, entry := range tc.env {
+				switch entry.Name {
+				case "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS":
+					counts[entry.Name]++
+					assert.Less(t, i, customIndex,
+						"%s must precede custom env vars so $(%s) expands", entry.Name, entry.Name)
+					if entry.Name == "DB_HOST" {
+						assert.Equal(t, db.Host, entry.Value, "a custom env var must not override DB_HOST")
+					}
+				}
+			}
+
+			for _, name := range []string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"} {
+				assert.Equal(t, 1, counts[name], "%s should appear exactly once", name)
+			}
+		})
+	}
+}
+
 func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
