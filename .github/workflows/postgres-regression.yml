@@ -1,0 +1,45 @@
+# Copyright Contributors to the Open Cluster Management project
+
+name: PostgreSQL regression
+
+on:
+  pull_request:
+    paths:
+      - 'controllers/postgres/*.sql'
+      - '.github/workflows/postgres-regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  intercluster-edges:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: search_test
+          POSTGRES_PASSWORD: search_test
+          POSTGRES_DB: search_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U search_test -d search_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Test interCluster edge triggers
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGUSER: search_test
+          PGPASSWORD: search_test
+          PGDATABASE: search_test
+        run: psql -X --no-password --set=ON_ERROR_STOP=1 --file=controllers/postgres/intercluster_edges_test.sql
