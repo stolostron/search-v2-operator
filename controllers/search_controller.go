@@ -19,7 +19,6 @@ package controllers
 import (
 	"context"
 	stderrors "errors"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -428,59 +427,6 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, stderrors.Join(externalDBErr, externalDBStatusErr)
 	}
 	return ctrl.Result{}, externalDBErr
-}
-
-func (r *SearchReconciler) validateExternalPostgres(
-	ctx context.Context, instance *searchv1alpha1.Search,
-) (*ExternalDBConfig, error) {
-	secretName := instance.Spec.ExternalDBInstance
-	if secretName == "" {
-		r.externalDBCache.clear()
-		return nil, nil
-	}
-
-	// Never fall back to the cached client for external DB Secrets.
-	if r.APIReader == nil {
-		r.externalDBCache.clear()
-		return nil, fmt.Errorf(
-			"cannot read the external PostgreSQL Secret: no uncached reader is configured")
-	}
-
-	key := types.NamespacedName{
-		Namespace: instance.Namespace,
-		Name:      secretName,
-	}
-	secret := &corev1.Secret{}
-	if err := r.APIReader.Get(ctx, key, secret); err != nil {
-		r.externalDBCache.clear()
-		return nil, fmt.Errorf("get external PostgreSQL Secret %s: %w", key, err)
-	}
-
-	// Deployments need the parsed config even on a cache hit.
-	db, err := parseExternalDBSecret(secret)
-	if err != nil {
-		r.externalDBCache.clear()
-		return nil, err
-	}
-
-	identity := externalDBSecretIdentity{
-		namespace:       secret.Namespace,
-		name:            secret.Name,
-		uid:             secret.UID,
-		resourceVersion: secret.ResourceVersion,
-	}
-
-	if r.externalDBCache.valid(identity, time.Now()) {
-		return db, nil
-	}
-
-	if err := r.checkExternalDBConnection(ctx, db); err != nil {
-		r.externalDBCache.clear()
-		return nil, err
-	}
-
-	r.externalDBCache.record(identity, time.Now())
-	return db, nil
 }
 
 // mapExternalDBSecret enqueues Search CRs referencing the given Secret.
