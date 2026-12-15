@@ -126,7 +126,10 @@ func main() {
 	}
 
 	if err = (&controllers.SearchReconciler{
-		Client:        mgr.GetClient(),
+		Client: mgr.GetClient(),
+		// Uncached reader for the customer-provided external PostgreSQL Secret:
+		// the Secret cache transform strips Data and StringData.
+		APIReader:     mgr.GetAPIReader(),
 		DynamicClient: dynClient,
 		Scheme:        mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
