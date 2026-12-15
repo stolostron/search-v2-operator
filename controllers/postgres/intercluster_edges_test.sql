@@ -1,11 +1,45 @@
 -- Copyright Contributors to the Open Cluster Management project
--- Run against an empty test database:
+-- Run against a disposable database with no existing Search schema:
 -- psql -X -d <test-db> -f controllers/postgres/intercluster_edges_test.sql
 \set ON_ERROR_STOP on
 BEGIN;
 -- Fail rather than touching an existing Search schema.
-CREATE SCHEMA search;
+DO $$
+BEGIN
+  IF to_regnamespace('search') IS NOT NULL THEN
+    RAISE EXCEPTION 'Run this test in a disposable database without a Search schema';
+  END IF;
+END;
+$$;
 \ir schema.sql
+
+-- Verify the keys used by indexer upserts and the indexes created at startup.
+DO $$
+DECLARE
+  missing_indexes text;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'search.resources'::regclass
+                 AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (uid)') THEN
+    RAISE EXCEPTION 'Missing resources primary key on uid';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'search.edges'::regclass
+                 AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (sourceid, destid, edgetype)') THEN
+    RAISE EXCEPTION 'Missing edges primary key on sourceid, destid, edgetype';
+  END IF;
+  SELECT string_agg(expected.name, ', ' ORDER BY expected.name) INTO missing_indexes
+  FROM (VALUES ('resources', 'data_kind_idx'), ('resources', 'data_namespace_idx'),
+               ('resources', 'data_name_idx'), ('resources', 'data_cluster_idx'),
+               ('resources', 'data_composite_idx'), ('resources', 'data_hubcluster_idx'),
+               ('edges', 'edges_sourceid_idx'), ('edges', 'edges_destid_idx'),
+               ('edges', 'edges_cluster_idx')) AS expected(tbl, name)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'search'
+                    AND tablename = expected.tbl AND indexname = expected.name);
+  IF missing_indexes IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing Search indexes: %', missing_indexes;
+  END IF;
+END;
+$$;
+
 \ir functions_and_triggers.sql
 
 INSERT INTO search.resources (uid, cluster, data) VALUES
@@ -88,4 +122,18 @@ BEGIN
 END;
 $$;
 
-ROLLBACK;
+COMMIT;
+
+-- NOTIFY is delivered only on commit. Listen after the edge tests so psql
+-- prints only the notifications for this fixture. CI checks its output.
+LISTEN search_resources_notify;
+BEGIN;
+INSERT INTO search.resources (uid, cluster, data)
+VALUES ('notification-fixture', 'hub', '{"kind":"ConfigMap","name":"before"}');
+UPDATE search.resources SET data = jsonb_set(data, '{name}', '"after"')
+WHERE uid = 'notification-fixture';
+DELETE FROM search.resources WHERE uid = 'notification-fixture';
+COMMIT;
+UNLISTEN search_resources_notify;
+
+DROP SCHEMA search CASCADE;

@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  intercluster-edges:
+  search-sql:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     services:
@@ -35,11 +35,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test interCluster edge triggers
+      - name: Test Search schema and triggers
         env:
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports['5432'] }}
           PGUSER: search_test
           PGPASSWORD: search_test
           PGDATABASE: search_test
-        run: psql -X --no-password --set=ON_ERROR_STOP=1 --file=controllers/postgres/intercluster_edges_test.sql
+        shell: bash
+        run: |
+          output=$(mktemp)
+          trap 'rm -f "$output"' EXIT
+          LC_ALL=C psql -X --no-password --set=ON_ERROR_STOP=1 \
+            --file=controllers/postgres/intercluster_edges_test.sql | tee "$output"
+          for operation in INSERT UPDATE DELETE; do
+            if ! grep -F 'Asynchronous notification "search_resources_notify"' "$output" |
+                grep -E '"uid"[[:space:]]*:[[:space:]]*"notification-fixture"' |
+                grep -E "\"operation\"[[:space:]]*:[[:space:]]*\"$operation\"" >/dev/null; then
+              echo "Missing $operation notification for notification-fixture" >&2
+              exit 1
+            fi
+          done
