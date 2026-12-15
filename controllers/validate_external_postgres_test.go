@@ -18,6 +18,7 @@ import (
 	monitorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -348,7 +349,7 @@ func TestReportExternalDBStatusFailureSetsConditionFalse(t *testing.T) {
 	r := statusReconciler(t, instance)
 
 	_, validationErr := parseExternalDBSecret(externalDBSecret(map[string]string{}))
-	r.reportExternalDBStatus(context.Background(), instance, nil, validationErr)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
 
 	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
 	if condition == nil {
@@ -369,7 +370,7 @@ func TestReportExternalDBStatusDoesNotLeakCredentials(t *testing.T) {
 	data := validExternalDBData()
 	data["database-port"] = "notaport"
 	_, validationErr := parseExternalDBSecret(externalDBSecret(data))
-	r.reportExternalDBStatus(context.Background(), instance, nil, validationErr)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
 
 	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
 	if condition == nil {
@@ -385,7 +386,7 @@ func TestReportExternalDBStatusSuccessSetsConditionTrue(t *testing.T) {
 
 	db, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
 	assert.NoError(t, err)
-	r.reportExternalDBStatus(context.Background(), instance, db, nil)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, db, nil))
 
 	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
 	if condition == nil {
@@ -408,7 +409,7 @@ func TestReportExternalDBStatusRemovesConditionWhenNotConfigured(t *testing.T) {
 	instance := searchInstance("test-namespace", unrelated, stale)
 	r := statusReconciler(t, instance)
 
-	r.reportExternalDBStatus(context.Background(), instance, nil, nil)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, nil))
 
 	assert.Nil(t, storedCondition(t, r, instance, CONDITION_EXTERNAL_DB))
 	assert.NotNil(t, storedCondition(t, r, instance, CONDITION_GLOBAL_SEARCH),
@@ -422,15 +423,15 @@ func TestReportExternalDBStatusDoesNotRewriteUnchangedCondition(t *testing.T) {
 
 	_, validationErr := parseExternalDBSecret(externalDBSecret(map[string]string{}))
 
-	r.reportExternalDBStatus(context.Background(), instance, nil, validationErr)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
 	afterFirst := storedResourceVersion(t, r, instance)
 
-	r.reportExternalDBStatus(context.Background(), instance, nil, validationErr)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
 	assert.Equal(t, afterFirst, storedResourceVersion(t, r, instance))
 
 	db, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
 	assert.NoError(t, err)
-	r.reportExternalDBStatus(context.Background(), instance, db, nil)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, db, nil))
 	assert.NotEqual(t, afterFirst, storedResourceVersion(t, r, instance))
 }
 
@@ -439,7 +440,7 @@ func TestReportExternalDBStatusIsSilentWhenNotConfigured(t *testing.T) {
 	r := statusReconciler(t, instance)
 	before := storedResourceVersion(t, r, instance)
 
-	r.reportExternalDBStatus(context.Background(), instance, nil, nil)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, nil))
 
 	assert.Nil(t, storedCondition(t, r, instance, CONDITION_EXTERNAL_DB))
 	assert.Equal(t, before, storedResourceVersion(t, r, instance))
