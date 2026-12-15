@@ -905,6 +905,23 @@ func searchLabels(labels map[string]string) bool {
 	return ok && value == "search-v2-operator"
 }
 
+const (
+	externalDBCAVolumeName = "search-external-db-ca"
+	externalDBCAMountPath  = "/sslcert-ca"
+	externalDBCAPath       = externalDBCAMountPath + "/" + externalDBCAKey
+)
+
+// externalDBTLSEnvVars are derived from the external database configuration.
+// They are removed from custom env in both modes so they cannot be overridden.
+var externalDBTLSEnvVars = []string{"EXTERNAL_DB_ENABLED", "DB_SSLROOTCERT"}
+
+// removeEnvVars deletes the named variables from env.
+func removeEnvVars(env []corev1.EnvVar, names ...string) []corev1.EnvVar {
+	return slices.DeleteFunc(env, func(entry corev1.EnvVar) bool {
+		return slices.Contains(names, entry.Name)
+	})
+}
+
 // setExternalPostgresEnv places external DB variables before custom
 // environment variables so Kubernetes can expand $(VAR) references.
 func setExternalPostgresEnv(
@@ -912,23 +929,46 @@ func setExternalPostgresEnv(
 	db *ExternalDBConfig,
 	secretName, userKey, passwordKey string,
 ) []corev1.EnvVar {
-	env = slices.DeleteFunc(env, func(entry corev1.EnvVar) bool {
-		switch entry.Name {
-		case "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS":
-			return true
-		default:
-			return false
-		}
-	})
+	env = removeEnvVars(env, append([]string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"},
+		externalDBTLSEnvVars...)...)
 
 	dbEnv := []corev1.EnvVar{
-		newEnvVar("DB_HOST", db.Host),
+		newEnvVar("DB_HOST", strings.ReplaceAll(db.Host, "$", "$$")),
 		newEnvVar("DB_PORT", db.Port),
 		// Escape dollar signs to prevent Kubernetes environment variable expansion.
 		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
 		newSecretEnvVar("DB_USER", userKey, secretName),
 		newSecretEnvVar("DB_PASS", passwordKey, secretName),
+		newEnvVar("EXTERNAL_DB_ENABLED", "true"),
 	}
-
+	if useExternalDBCA(db) {
+		dbEnv = append(dbEnv, newEnvVar("DB_SSLROOTCERT", externalDBCAPath))
+	}
 	return append(dbEnv, env...)
+}
+
+// externalDBCAVolume projects only ca.crt from the customer-owned Secret.
+func externalDBCAVolume(secretName string) corev1.Volume {
+	return corev1.Volume{
+		Name: externalDBCAVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{
+				SecretName: secretName,
+				Items:      []corev1.KeyToPath{{Key: externalDBCAKey, Path: externalDBCAKey}},
+			},
+		},
+	}
+}
+
+func externalDBCAVolumeMount() corev1.VolumeMount {
+	return corev1.VolumeMount{
+		Name:      externalDBCAVolumeName,
+		MountPath: externalDBCAMountPath,
+		ReadOnly:  true,
+	}
+}
+
+// useExternalDBCA reports whether the external Secret provides a CA to mount.
+func useExternalDBCA(db *ExternalDBConfig) bool {
+	return db != nil && db.CACert != ""
 }

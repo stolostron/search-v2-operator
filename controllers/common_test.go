@@ -10,6 +10,8 @@ import (
 
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -1810,10 +1812,12 @@ func TestExternalPostgresEnvPrecedesCustomEnv(t *testing.T) {
 	}
 }
 
-func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
+// DB_HOST and DB_NAME are plain values, so a dollar sign must be escaped or
+// Kubernetes would expand it before the container reads it.
+func TestExternalPostgresValueEscaping(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		database string
+		value    string
 		expected string
 	}{
 		{"plain name", "search", "search"},
@@ -1823,9 +1827,9 @@ func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := &ExternalDBConfig{
-				Host:     "external-postgres",
+				Host:     tc.value,
 				Port:     "5432",
-				Database: tc.database,
+				Database: tc.value,
 			}
 
 			env := setExternalPostgresEnv(
@@ -1834,16 +1838,204 @@ func TestExternalPostgresDatabaseNameEscaping(t *testing.T) {
 				externalDBWriterPasswordKey,
 			)
 
-			count := 0
+			counts := make(map[string]int)
 			for _, entry := range env {
-				if entry.Name == "DB_NAME" {
-					count++
-					assert.Equal(t, tc.expected, entry.Value)
-					assert.Nil(t, entry.ValueFrom)
+				switch entry.Name {
+				case "DB_HOST", "DB_NAME":
+					counts[entry.Name]++
+					assert.Equal(t, tc.expected, entry.Value, entry.Name)
+					assert.Nil(t, entry.ValueFrom, entry.Name)
 				}
 			}
 
-			assert.Equal(t, 1, count, "DB_NAME should appear exactly once")
+			for _, name := range []string{"DB_HOST", "DB_NAME"} {
+				assert.Equal(t, 1, counts[name], "%s should appear exactly once", name)
+			}
+		})
+	}
+}
+
+// envByName indexes container env by variable name.
+func envByName(env []corev1.EnvVar) map[string]corev1.EnvVar {
+	byName := make(map[string]corev1.EnvVar, len(env))
+	for _, entry := range env {
+		byName[entry.Name] = entry
+	}
+	return byName
+}
+
+// findVolume returns the named volume, if present.
+func findVolume(volumes []corev1.Volume, name string) *corev1.Volume {
+	for i := range volumes {
+		if volumes[i].Name == name {
+			return &volumes[i]
+		}
+	}
+	return nil
+}
+
+// findVolumeMount returns the named mount, if present.
+func findVolumeMount(mounts []corev1.VolumeMount, name string) *corev1.VolumeMount {
+	for i := range mounts {
+		if mounts[i].Name == name {
+			return &mounts[i]
+		}
+	}
+	return nil
+}
+
+// externalDBTestInstance builds a Search CR pointing at an external Secret,
+// with custom env that tries to override the operator-owned TLS variables.
+func externalDBTestInstance() *searchv1alpha1.Search {
+	instance := &searchv1alpha1.Search{
+		ObjectMeta: metav1.ObjectMeta{Name: OperatorName, Namespace: "test-ns"},
+	}
+	instance.Spec.ExternalDBInstance = "search-external-pg"
+
+	customEnv := []corev1.EnvVar{
+		{Name: "EXTERNAL_DB_ENABLED", Value: "false"},
+		{Name: "DB_SSLROOTCERT", Value: "/tmp/attacker.crt"},
+		{Name: "CUSTOM_DSN", Value: "postgres://$(DB_HOST):$(DB_PORT)"},
+	}
+	instance.Spec.Deployments.Indexer.Env = customEnv
+	instance.Spec.Deployments.QueryAPI.Env = customEnv
+	return instance
+}
+
+// deploymentsUnderTest builds the indexer and API deployments for one DB config.
+func deploymentsUnderTest(instance *searchv1alpha1.Search, db *ExternalDBConfig) []struct {
+	name       string
+	deployment *appsv1.Deployment
+	certVolume string
+} {
+	r := &SearchReconciler{Scheme: testScheme()}
+	return []struct {
+		name       string
+		deployment *appsv1.Deployment
+		certVolume string
+	}{
+		{"indexer", r.IndexerDeployment(instance, nil, db), "search-indexer-certs"},
+		{"api", r.APIDeployment(instance, nil, db), "search-api-certs"},
+	}
+}
+
+// Verify that external DB TLS settings cannot be overridden by custom
+// environment variables and that dollar signs in DB_HOST are escaped.
+func TestExternalDBTLSEnv(t *testing.T) {
+	instance := externalDBTestInstance()
+	db := &ExternalDBConfig{
+		Host: "pg-$(HOSTNAME)", Port: "6432", Database: "searchtest",
+		CACert: "-----BEGIN CERTIFICATE-----\nnot-validated-here\n-----END CERTIFICATE-----",
+	}
+
+	for _, tc := range deploymentsUnderTest(instance, db) {
+		t.Run(tc.name, func(t *testing.T) {
+			container := tc.deployment.Spec.Template.Spec.Containers[0]
+			env := envByName(container.Env)
+
+			assert.Equal(t, "pg-$$(HOSTNAME)", env["DB_HOST"].Value)
+			assert.Equal(t, "true", env["EXTERNAL_DB_ENABLED"].Value)
+			assert.Nil(t, env["EXTERNAL_DB_ENABLED"].ValueFrom)
+			assert.Equal(t, "/sslcert-ca/ca.crt", env["DB_SSLROOTCERT"].Value)
+
+			counts := make(map[string]int)
+			customIndex := -1
+			for i, entry := range container.Env {
+				counts[entry.Name]++
+				if entry.Name == "CUSTOM_DSN" {
+					customIndex = i
+				}
+			}
+			require.NotEqual(t, -1, customIndex, "the custom env var must be preserved")
+
+			for i, entry := range container.Env {
+				switch entry.Name {
+				case "EXTERNAL_DB_ENABLED", "DB_SSLROOTCERT":
+					assert.Equal(t, 1, counts[entry.Name], "%s should appear exactly once", entry.Name)
+					assert.Less(t, i, customIndex, "%s must precede custom env vars", entry.Name)
+				}
+			}
+
+			// Each managed database environment variable appears exactly once.
+			for _, name := range []string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"} {
+				assert.Equal(t, 1, counts[name], "%s should appear exactly once", name)
+			}
+		})
+	}
+}
+
+// Only ca.crt is projected from the customer-owned Secret.
+func TestExternalDBCAVolume(t *testing.T) {
+	instance := externalDBTestInstance()
+	db := &ExternalDBConfig{
+		Host: "external-postgres", Port: "6432", Database: "searchtest", CACert: "pem",
+	}
+
+	for _, tc := range deploymentsUnderTest(instance, db) {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := tc.deployment.Spec.Template.Spec
+
+			volume := findVolume(pod.Volumes, externalDBCAVolumeName)
+			require.NotNil(t, volume, "the CA volume must be present")
+			require.NotNil(t, volume.Secret)
+			assert.Equal(t, instance.Spec.ExternalDBInstance, volume.Secret.SecretName)
+			assert.Equal(t, []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, volume.Secret.Items,
+				"only ca.crt may be projected, never the credential keys")
+
+			mount := findVolumeMount(pod.Containers[0].VolumeMounts, externalDBCAVolumeName)
+			require.NotNil(t, mount, "the CA mount must be present")
+			assert.Equal(t, "/sslcert-ca", mount.MountPath)
+			assert.True(t, mount.ReadOnly)
+
+			// The existing serving-certificate mount is untouched.
+			assert.NotNil(t, findVolumeMount(pod.Containers[0].VolumeMounts, tc.certVolume))
+		})
+	}
+}
+
+// Without a custom CA, the operator enables external DB mode
+// without setting DB_SSLROOTCERT or mounting a CA volume.
+func TestExternalDBWithoutCA(t *testing.T) {
+	instance := externalDBTestInstance()
+	db := &ExternalDBConfig{Host: "external-postgres", Port: "6432", Database: "searchtest"}
+
+	for _, tc := range deploymentsUnderTest(instance, db) {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := tc.deployment.Spec.Template.Spec
+			env := envByName(pod.Containers[0].Env)
+
+			assert.Equal(t, "true", env["EXTERNAL_DB_ENABLED"].Value)
+			_, present := env["DB_SSLROOTCERT"]
+			assert.False(t, present, "DB_SSLROOTCERT must be unset so the system trust store is used")
+
+			assert.Nil(t, findVolume(pod.Volumes, externalDBCAVolumeName))
+			assert.Nil(t, findVolumeMount(pod.Containers[0].VolumeMounts, externalDBCAVolumeName))
+		})
+	}
+}
+
+// Internal mode must not inherit either variable, including from custom env.
+func TestInternalDBRejectsTLSEnvOverrides(t *testing.T) {
+	instance := externalDBTestInstance()
+	instance.Spec.ExternalDBInstance = ""
+
+	for _, tc := range deploymentsUnderTest(instance, nil) {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := tc.deployment.Spec.Template.Spec
+			env := envByName(pod.Containers[0].Env)
+
+			_, enabled := env["EXTERNAL_DB_ENABLED"]
+			assert.False(t, enabled, "internal mode must not set EXTERNAL_DB_ENABLED")
+			_, rootCert := env["DB_SSLROOTCERT"]
+			assert.False(t, rootCert, "internal mode must not set DB_SSLROOTCERT")
+
+			// Unrelated custom env and internal DB defaults are preserved.
+			assert.Contains(t, env, "CUSTOM_DSN")
+			assert.Equal(t, "search-postgres.test-ns.svc", env["DB_HOST"].Value)
+			require.NotNil(t, env["DB_USER"].ValueFrom, "internal DB_USER comes from the Secret")
+
+			assert.Nil(t, findVolume(pod.Volumes, externalDBCAVolumeName))
+			assert.Nil(t, findVolumeMount(pod.Containers[0].VolumeMounts, externalDBCAVolumeName))
 		})
 	}
 }
