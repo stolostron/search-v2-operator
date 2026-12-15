@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -338,39 +339,35 @@ func validateExternalPostgresVersion(version int) error {
 
 // reportExternalDBStatus reports external PostgreSQL validation results on the Search CR.
 func (r *SearchReconciler) reportExternalDBStatus(ctx context.Context, instance *searchv1alpha1.Search,
-	db *ExternalDBConfig, validationErr error) {
-	if validationErr != nil {
-		r.updateStatusCondition(ctx, instance, metav1.Condition{
-			Type:               CONDITION_EXTERNAL_DB,
-			Status:             metav1.ConditionFalse,
-			Reason:             reasonExternalDBValidationFailed,
-			Message:            "Failed to validate external PostgreSQL. " + validationErr.Error(),
-			LastTransitionTime: metav1.Now(),
+	db *ExternalDBConfig, validationErr error) error {
+	// Leave the original object untouched if the write fails: later reconcilers
+	// may also update Search status during this pass.
+	updated := instance.DeepCopy()
+	var changed bool
+	switch {
+	case validationErr != nil:
+		changed = meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+			Type:    CONDITION_EXTERNAL_DB,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonExternalDBValidationFailed,
+			Message: "Failed to validate external PostgreSQL. " + validationErr.Error(),
 		})
-		return
-	}
-
-	if db != nil {
-		r.updateStatusCondition(ctx, instance, metav1.Condition{
-			Type:               CONDITION_EXTERNAL_DB,
-			Status:             metav1.ConditionTrue,
-			Reason:             "None",
-			Message:            "External PostgreSQL validation succeeded.",
-			LastTransitionTime: metav1.Now(),
+	case db != nil:
+		changed = meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+			Type:    CONDITION_EXTERNAL_DB,
+			Status:  metav1.ConditionTrue,
+			Reason:  "None",
+			Message: "External PostgreSQL validation succeeded.",
 		})
-		return
+	default:
+		changed = meta.RemoveStatusCondition(&updated.Status.Conditions, CONDITION_EXTERNAL_DB)
 	}
-
-	// External PostgreSQL is not configured. Remove the condition if an earlier reconcile set it.
-	for index, condition := range instance.Status.Conditions {
-		if condition.Type != CONDITION_EXTERNAL_DB {
-			continue
-		}
-		instance.Status.Conditions = append(instance.Status.Conditions[:index],
-			instance.Status.Conditions[index+1:]...)
-		if err := r.commitSearchCRInstanceState(ctx, instance); err != nil {
-			log.Error(err, "Failed to remove the ExternalDatabaseReady status condition.")
-		}
-		return
+	if !changed {
+		return nil
 	}
+	if err := r.commitSearchCRInstanceState(ctx, updated); err != nil {
+		return fmt.Errorf("write %s condition: %w", CONDITION_EXTERNAL_DB, err)
+	}
+	*instance = *updated
+	return nil
 }

@@ -29,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -447,6 +448,11 @@ func TestReportExternalDBStatusIsSilentWhenNotConfigured(t *testing.T) {
 // externalDBReconciler builds a reconciler able to run a full Reconcile over the given objects.
 func externalDBReconciler(t *testing.T, objs ...runtime.Object) *SearchReconciler {
 	t.Helper()
+	return externalDBReconcilerWithInterceptor(t, interceptor.Funcs{}, objs...)
+}
+
+func externalDBReconcilerWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ...runtime.Object) *SearchReconciler {
+	t.Helper()
 	s := scheme.Scheme
 	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
 		t.Fatalf("error adding search scheme: %v", err)
@@ -458,7 +464,7 @@ func externalDBReconciler(t *testing.T, objs ...runtime.Object) *SearchReconcile
 		t.Fatalf("error adding monitor scheme: %v", err)
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&searchv1alpha1.Search{}).WithRuntimeObjects(objs...).Build()
+		WithStatusSubresource(&searchv1alpha1.Search{}).WithRuntimeObjects(objs...).WithInterceptorFuncs(funcs).Build()
 	return &SearchReconciler{Client: cl, APIReader: cl, DynamicClient: fakeDynClient(), Scheme: s}
 }
 
@@ -624,6 +630,82 @@ func TestReconcileExternalDBFailureLeavesInternalDeploymentsUnchanged(t *testing
 	assert.Equal(t, reasonExternalDBValidationFailed, condition.Reason)
 	assert.Contains(t, condition.Message, "reader-user")
 	assert.Contains(t, condition.Message, "reader-password")
+}
+
+func TestReconcileRetriesExternalDBStatusWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldStatus  metav1.ConditionStatus
+		wantStatus metav1.ConditionStatus
+		configured bool
+		invalid    bool
+	}{
+		{name: "enable", oldStatus: metav1.ConditionFalse, wantStatus: metav1.ConditionTrue, configured: true},
+		{name: "disable", oldStatus: metav1.ConditionTrue},
+		{name: "reject", oldStatus: metav1.ConditionTrue, wantStatus: metav1.ConditionFalse, configured: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			namespace := "test-db-status-" + tc.name
+			instance := searchInstance(namespace, metav1.Condition{
+				Type: CONDITION_EXTERNAL_DB, Status: tc.oldStatus, Reason: "Test", LastTransitionTime: metav1.Now(),
+			})
+			secret := externalDBSecret(validExternalDBData())
+			secret.Namespace = namespace
+			if tc.configured {
+				instance.Spec.ExternalDBInstance = secret.Name
+			}
+			if tc.invalid {
+				delete(secret.Data, externalDBWriterPasswordKey)
+			}
+			writeErr := errors.New("injected status write failure")
+			failWrite := true
+			r := externalDBReconcilerWithInterceptor(t, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object,
+					opts ...client.SubResourceUpdateOption) error {
+					if _, ok := obj.(*searchv1alpha1.Search); ok && subResource == "status" && failWrite {
+						failWrite = false
+						return writeErr
+					}
+					return cl.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+			}, instance, secret,
+				dbDeployment(indexerDeploymentName, namespace, "previous.example.com"),
+				dbDeployment(apiDeploymentName, namespace, "previous.example.com"))
+			r.validateExternalDBConn = func(context.Context, *ExternalDBConfig) error { return nil }
+
+			err := reconcileSearch(t, r, namespace)
+			assert.ErrorIs(t, err, writeErr, "controller-runtime must retry the failed status write")
+			if tc.invalid {
+				assert.ErrorContains(t, err, externalDBWriterPasswordKey, "keep the validation error too")
+			}
+			if condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB); assert.NotNil(t, condition) {
+				assert.Equal(t, tc.oldStatus, condition.Status, "the failed write must not leak into later status updates")
+			}
+			wantHost := internalDBHost(namespace)
+			if tc.invalid {
+				wantHost = "previous.example.com"
+			} else if tc.configured {
+				wantHost = string(secret.Data[externalDBHostKey])
+			}
+			for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+				assert.Equal(t, wantHost, dbHostEnv(t, r, name, namespace), "%s must follow the validation result", name)
+			}
+
+			err = reconcileSearch(t, r, namespace)
+			if tc.invalid {
+				assert.ErrorContains(t, err, externalDBWriterPasswordKey)
+				assert.NotErrorIs(t, err, writeErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+			if tc.wantStatus == "" {
+				assert.Nil(t, condition, "the retry must remove the stale condition")
+			} else if assert.NotNil(t, condition) {
+				assert.Equal(t, tc.wantStatus, condition.Status, "the retry must persist the correct condition")
+			}
+		})
+	}
 }
 
 // --- External PostgreSQL validation caching -------------------------------

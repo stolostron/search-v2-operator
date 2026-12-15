@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
@@ -318,7 +319,7 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return *result, err
 	}
 	externalDB, externalDBErr := r.validateExternalPostgres(ctx, instance)
-	r.reportExternalDBStatus(ctx, instance, externalDB, externalDBErr)
+	externalDBStatusErr := r.reportExternalDBStatus(ctx, instance, externalDB, externalDBErr)
 	if externalDBErr != nil {
 		log.Error(externalDBErr, "External PostgreSQL validation failed; skipping Search database switch")
 	} else {
@@ -423,10 +424,10 @@ func (r *SearchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(err, "Failed to delete legacy ServiceAccount", "name", "search-serviceaccount")
 		return ctrl.Result{}, err
 	}
-	if externalDBErr != nil {
-		return ctrl.Result{}, externalDBErr
+	if externalDBStatusErr != nil {
+		return ctrl.Result{}, stderrors.Join(externalDBErr, externalDBStatusErr)
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, externalDBErr
 }
 
 func (r *SearchReconciler) validateExternalPostgres(
