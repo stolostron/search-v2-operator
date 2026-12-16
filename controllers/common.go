@@ -913,7 +913,7 @@ const (
 
 // externalDBTLSEnvVars are derived from the external database configuration.
 // They are removed from custom env in both modes so they cannot be overridden.
-var externalDBTLSEnvVars = []string{"EXTERNAL_DB_ENABLED", "DB_SSLROOTCERT"}
+var externalDBTLSEnvVars = []string{"DB_SSL_VERIFY_FULL", "DB_SSLROOTCERT"}
 
 // removeEnvVars deletes the named variables from env.
 func removeEnvVars(env []corev1.EnvVar, names ...string) []corev1.EnvVar {
@@ -939,7 +939,7 @@ func setExternalPostgresEnv(
 		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
 		newSecretEnvVar("DB_USER", userKey, secretName),
 		newSecretEnvVar("DB_PASS", passwordKey, secretName),
-		newEnvVar("EXTERNAL_DB_ENABLED", "true"),
+		newEnvVar("DB_SSL_VERIFY_FULL", "true"),
 	}
 	if useExternalDBCA(db) {
 		dbEnv = append(dbEnv, newEnvVar("DB_SSLROOTCERT", externalDBCAPath))

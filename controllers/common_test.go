@@ -1893,7 +1893,7 @@ func externalDBTestInstance() *searchv1alpha1.Search {
 	instance.Spec.ExternalDBInstance = "search-external-pg"
 
 	customEnv := []corev1.EnvVar{
-		{Name: "EXTERNAL_DB_ENABLED", Value: "false"},
+		{Name: "DB_SSL_VERIFY_FULL", Value: "false"},
 		{Name: "DB_SSLROOTCERT", Value: "/tmp/attacker.crt"},
 		{Name: "CUSTOM_DSN", Value: "postgres://$(DB_HOST):$(DB_PORT)"},
 	}
@@ -1934,8 +1934,8 @@ func TestExternalDBTLSEnv(t *testing.T) {
 			env := envByName(container.Env)
 
 			assert.Equal(t, "pg-$$(HOSTNAME)", env["DB_HOST"].Value)
-			assert.Equal(t, "true", env["EXTERNAL_DB_ENABLED"].Value)
-			assert.Nil(t, env["EXTERNAL_DB_ENABLED"].ValueFrom)
+			assert.Equal(t, "true", env["DB_SSL_VERIFY_FULL"].Value)
+			assert.Nil(t, env["DB_SSL_VERIFY_FULL"].ValueFrom)
 			assert.Equal(t, "/sslcert-ca/ca.crt", env["DB_SSLROOTCERT"].Value)
 
 			counts := make(map[string]int)
@@ -1950,7 +1950,7 @@ func TestExternalDBTLSEnv(t *testing.T) {
 
 			for i, entry := range container.Env {
 				switch entry.Name {
-				case "EXTERNAL_DB_ENABLED", "DB_SSLROOTCERT":
+				case "DB_SSL_VERIFY_FULL", "DB_SSLROOTCERT":
 					assert.Equal(t, 1, counts[entry.Name], "%s should appear exactly once", entry.Name)
 					assert.Less(t, i, customIndex, "%s must precede custom env vars", entry.Name)
 				}
@@ -2004,7 +2004,7 @@ func TestExternalDBWithoutCA(t *testing.T) {
 			pod := tc.deployment.Spec.Template.Spec
 			env := envByName(pod.Containers[0].Env)
 
-			assert.Equal(t, "true", env["EXTERNAL_DB_ENABLED"].Value)
+			assert.Equal(t, "true", env["DB_SSL_VERIFY_FULL"].Value)
 			_, present := env["DB_SSLROOTCERT"]
 			assert.False(t, present, "DB_SSLROOTCERT must be unset so the system trust store is used")
 
@@ -2024,8 +2024,8 @@ func TestInternalDBRejectsTLSEnvOverrides(t *testing.T) {
 			pod := tc.deployment.Spec.Template.Spec
 			env := envByName(pod.Containers[0].Env)
 
-			_, enabled := env["EXTERNAL_DB_ENABLED"]
-			assert.False(t, enabled, "internal mode must not set EXTERNAL_DB_ENABLED")
+			_, enabled := env["DB_SSL_VERIFY_FULL"]
+			assert.False(t, enabled, "internal mode must not set DB_SSL_VERIFY_FULL")
 			_, rootCert := env["DB_SSLROOTCERT"]
 			assert.False(t, rootCert, "internal mode must not set DB_SSLROOTCERT")
 
