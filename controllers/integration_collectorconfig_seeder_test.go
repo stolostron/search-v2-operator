@@ -228,7 +228,7 @@ func TestIntegrationCollectorConfigSeeder_RejectsAmbiguousSearchCR(t *testing.T)
 	done := make(chan error, 1)
 	go func() { done <- seeder.Start(ctx) }()
 
-	<-done // Start always returns nil once ctx is done, whether paused, retrying, or ambiguous.
+	require.NoError(t, <-done, "Start always returns nil once ctx is done, whether paused, retrying, or ambiguous")
 
 	for _, ns := range []string{"namespace-a", "namespace-b"} {
 		err := r.Get(context.TODO(), types.NamespacedName{

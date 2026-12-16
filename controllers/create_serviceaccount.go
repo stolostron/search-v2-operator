@@ -22,7 +22,11 @@ func (r *SearchReconciler) createSearchServiceAccount(ctx context.Context,
 		Name:      sa.Name,
 		Namespace: sa.Namespace,
 	}, found)
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil {
+		if !errors.IsNotFound(err) {
+			return &reconcile.Result{}, err
+		}
+
 		err = r.Create(ctx, sa)
 		if err != nil {
 			log.Error(err, "Could not create serviceaccount")

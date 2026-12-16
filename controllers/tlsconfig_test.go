@@ -134,6 +134,29 @@ func TestGetTLSEnvVars_CustomProfile(t *testing.T) {
 	// The cipher is still valid — just not set because Go auto-manages TLS 1.3 ciphers.
 }
 
+func TestGetWebhookTLSOpts_UsesClusterProfile(t *testing.T) {
+	apiServer := newFakeAPIServer(map[string]interface{}{
+		"type": "Modern",
+	})
+	client := newFakeDynamicClient(apiServer)
+
+	webhookTLSConfig := &tls.Config{}
+	for _, opt := range GetWebhookTLSOpts(context.Background(), client) {
+		opt(webhookTLSConfig)
+	}
+
+	assert.Equal(t, uint16(tls.VersionTLS13), webhookTLSConfig.MinVersion)
+}
+
+func TestGetWebhookTLSOpts_FallsBackToIntermediate(t *testing.T) {
+	webhookTLSConfig := &tls.Config{}
+	for _, opt := range GetWebhookTLSOpts(context.Background(), newFakeDynamicClient()) {
+		opt(webhookTLSConfig)
+	}
+
+	assert.Equal(t, uint16(tls.VersionTLS12), webhookTLSConfig.MinVersion)
+}
+
 func TestGetTLSEnvVars_CiphersAreIANANames(t *testing.T) {
 	apiServer := newFakeAPIServer(map[string]interface{}{
 		"type": "Intermediate",
@@ -166,7 +189,7 @@ func TestIndexerDeploymentIncludesTLSEnvVars(t *testing.T) {
 		{Name: "TLS_CIPHERS", Value: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
 	}
 
-	deployment := r.IndexerDeployment(instance, tlsEnvVars)
+	deployment := r.IndexerDeployment(instance, tlsEnvVars, nil)
 	envNames := envVarNames(deployment.Spec.Template.Spec.Containers[0].Env)
 	assert.Contains(t, envNames, "TLS_MIN_VERSION")
 	assert.Contains(t, envNames, "TLS_CIPHERS")
@@ -187,7 +210,7 @@ func TestAPIDeploymentIncludesTLSEnvVars(t *testing.T) {
 		{Name: "TLS_CIPHERS", Value: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
 	}
 
-	deployment := r.APIDeployment(instance, tlsEnvVars)
+	deployment := r.APIDeployment(instance, tlsEnvVars, nil)
 	envNames := envVarNames(deployment.Spec.Template.Spec.Containers[0].Env)
 	assert.Contains(t, envNames, "TLS_MIN_VERSION")
 	assert.Contains(t, envNames, "TLS_CIPHERS")
@@ -203,8 +226,8 @@ func TestDeploymentsWorkWithNilTLSEnvVars(t *testing.T) {
 		Scheme:        s,
 	}
 
-	indexer := r.IndexerDeployment(instance, nil)
-	api := r.APIDeployment(instance, nil)
+	indexer := r.IndexerDeployment(instance, nil, nil)
+	api := r.APIDeployment(instance, nil, nil)
 
 	indexerNames := envVarNames(indexer.Spec.Template.Spec.Containers[0].Env)
 	apiNames := envVarNames(api.Spec.Template.Spec.Containers[0].Env)

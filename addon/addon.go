@@ -72,28 +72,28 @@ var addonLog = ctrl.Log.WithName("addon")
 var SearchCollectorImage string = os.Getenv("COLLECTOR_IMAGE")
 
 type GlobalValues struct {
-	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,"`
+	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy"`
 	ImagePullSecret string            `json:"imagePullSecret"`
-	ImageOverrides  map[string]string `json:"imageOverrides,"`
-	ProxyConfig     map[string]string `json:"proxyConfig,"`
+	ImageOverrides  map[string]string `json:"imageOverrides"`
+	ProxyConfig     map[string]string `json:"proxyConfig"`
 }
 
 type UserArgs struct {
-	ConfigurableCollection bool   `json:"configurableCollection,"`
-	ContainerArgs          string `json:"containerArgs,"`
-	LimitMemory            string `json:"limitMemory,"`
-	RediscoverRate         int    `json:"rediscoverRate,"`
-	ReportRate             int    `json:"reportRate,"`
-	RequestMemory          string `json:"requestMemory,"`
-	ValidationMaxPending   int    `json:"validationMaxPending,"`
-	ValidationRate         int    `json:"validationRate,"`
+	ConfigurableCollection bool   `json:"configurableCollection"`
+	ContainerArgs          string `json:"containerArgs"`
+	LimitMemory            string `json:"limitMemory"`
+	RediscoverRate         int    `json:"rediscoverRate"`
+	ReportRate             int    `json:"reportRate"`
+	RequestMemory          string `json:"requestMemory"`
+	ValidationMaxPending   int    `json:"validationMaxPending"`
+	ValidationRate         int    `json:"validationRate"`
 }
 
 type Values struct {
-	GlobalValues           GlobalValues           `json:"global,"`
+	GlobalValues           GlobalValues           `json:"global"`
 	KubernetesDistribution string                 `json:"kubernetesDistribution"`
 	Prometheus             map[string]interface{} `json:"prometheus"`
-	UserArgs               UserArgs               `json:"userargs,"`
+	UserArgs               UserArgs               `json:"userargs"`
 }
 
 func getValue(cluster *clusterv1.ManagedCluster,

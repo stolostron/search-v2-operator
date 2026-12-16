@@ -1,6 +1,6 @@
 # Copyright Contributors to the Open Cluster Management project
 
-FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.26-rhel9 AS builder
+FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.27-rhel9 AS builder
 
 WORKDIR /workspace
 # Copy the Go Modules manifests
@@ -12,6 +12,7 @@ RUN go mod download
 
 # Copy the go source
 COPY main.go main.go
+COPY cache_options.go cache_options.go
 COPY api/ api/
 COPY controllers/ controllers/
 COPY addon/ addon/
@@ -20,7 +21,7 @@ COPY internal/ internal/
 
 # Build
 RUN go mod vendor
-RUN CGO_ENABLED=1 go build -a -o manager main.go
+RUN GOFIPS140=v1.26.0 CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime go build -a -o manager .
 FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest
 
 ENV USER_UID=1001 \

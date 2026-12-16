@@ -3,8 +3,11 @@ package controllers
 
 import (
 	"context"
+	"crypto/rand"
+	"math/big"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
@@ -16,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -703,9 +707,8 @@ func (r *SearchReconciler) GetDBConfigFromSearchCR(ctx context.Context,
 	return defaultValue
 }
 
-// workMemPattern matches valid PostgreSQL memory-unit values (e.g. "64MB", "4096kB", "1GB", "65536").
-// Any value not matching this pattern is rejected to prevent shell/SQL injection into the
-// generated postgresql-start.sh script.
+// Validate WORK_MEM to prevent SQL injection when the startup script
+// expands the environment variable.
 var workMemPattern = regexp.MustCompile(`^[0-9]+(kB|MB|GB|TB)?$`)
 
 // sanitizeDBConfig validates user-supplied DB config values. Returns the default
@@ -761,7 +764,7 @@ func (r *SearchReconciler) createOrUpdateDeployment(ctx context.Context, deploy 
 	if !DeploymentEquals(found, deploy) {
 		if err := r.Update(ctx, deploy); err != nil {
 			log.Error(err, "Could not update deployment")
-			return nil, nil
+			return &reconcile.Result{}, err
 		}
 		log.V(9).Info("Updated deployment ", "name", deploy)
 	}
@@ -769,7 +772,13 @@ func (r *SearchReconciler) createOrUpdateDeployment(ctx context.Context, deploy 
 }
 
 func (r *SearchReconciler) createService(ctx context.Context, svc *corev1.Service) (*reconcile.Result, error) {
-	found := &corev1.Service{}
+	// copy only service metadata in existence check Get to avoid storing entire object in memory
+	found := &metav1.PartialObjectMetadata{}
+	found.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "",
+		Version: "v1",
+		Kind:    "Service",
+	})
 	err := r.Get(ctx, types.NamespacedName{
 		Name:      svc.Name,
 		Namespace: svc.Namespace,
@@ -791,7 +800,7 @@ func (r *SearchReconciler) createService(ctx context.Context, svc *corev1.Servic
 	return nil, nil
 }
 
-func (r *SearchReconciler) createSecret(ctx context.Context, secret *corev1.Secret) (*reconcile.Result, error) {
+func (r *SearchReconciler) createDatabaseSecret(ctx context.Context, secret *corev1.Secret) (*reconcile.Result, error) {
 	found := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{
 		Name:      secret.Name,
@@ -799,6 +808,10 @@ func (r *SearchReconciler) createSecret(ctx context.Context, secret *corev1.Secr
 	}, found)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			// generate password only when certain secret doesn't exist
+			if p, ok := secret.StringData["database-password"]; ok && len(p) == 0 {
+				secret.StringData["database-password"] = generatePass(16)
+			}
 			err = r.Create(ctx, secret)
 			if err != nil {
 				log.Error(err, "Could not create secret")
@@ -811,7 +824,19 @@ func (r *SearchReconciler) createSecret(ctx context.Context, secret *corev1.Secr
 		return &reconcile.Result{}, err
 	}
 	return nil, nil
+}
 
+func generatePass(length int) string {
+	chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+		"abcdefghijklmnopqrstuvwxyz" +
+		"0123456789"
+
+	buf := make([]byte, length)
+	for i := 0; i < length; i++ {
+		nBig, _ := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+		buf[i] = chars[nBig.Int64()]
+	}
+	return string(buf)
 }
 
 func DeploymentEquals(current, new *appsv1.Deployment) bool {
@@ -878,4 +903,32 @@ func updateStatusCondition(instance *searchv1alpha1.Search, podList *corev1.PodL
 func searchLabels(labels map[string]string) bool {
 	value, ok := labels["component"]
 	return ok && value == "search-v2-operator"
+}
+
+// setExternalPostgresEnv places external DB variables before custom
+// environment variables so Kubernetes can expand $(VAR) references.
+func setExternalPostgresEnv(
+	env []corev1.EnvVar,
+	db *ExternalDBConfig,
+	secretName, userKey, passwordKey string,
+) []corev1.EnvVar {
+	env = slices.DeleteFunc(env, func(entry corev1.EnvVar) bool {
+		switch entry.Name {
+		case "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS":
+			return true
+		default:
+			return false
+		}
+	})
+
+	dbEnv := []corev1.EnvVar{
+		newEnvVar("DB_HOST", db.Host),
+		newEnvVar("DB_PORT", db.Port),
+		// Escape dollar signs to prevent Kubernetes environment variable expansion.
+		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
+		newSecretEnvVar("DB_USER", userKey, secretName),
+		newSecretEnvVar("DB_PASS", passwordKey, secretName),
+	}
+
+	return append(dbEnv, env...)
 }

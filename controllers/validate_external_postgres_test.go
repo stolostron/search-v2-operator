@@ -1,0 +1,1126 @@
+// Copyright Contributors to the Open Cluster Management project
+package controllers
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"testing"
+	"time"
+
+	monitorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+const testWriterPassword = "wr1ter-p4ss" // #nosec G101 - test fixture, not a real credential
+const testReaderPassword = "re4der-p4ss" // #nosec G101 - test fixture, not a real credential
+
+// externalDBSecret builds a customer-provided Secret from the given keys.
+func externalDBSecret(data map[string]string) *corev1.Secret {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: "test-namespace"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{},
+	}
+	for k, v := range data {
+		secret.Data[k] = []byte(v)
+	}
+	return secret
+}
+
+// validExternalDBData returns the minimum set of keys for a valid external DB Secret.
+func validExternalDBData() map[string]string {
+	return map[string]string{
+		"database-host":   "pg.example.com",
+		"database-port":   "5432",
+		"database-name":   "searchdb",
+		"writer-user":     "search_writer",
+		"writer-password": testWriterPassword,
+		"reader-user":     "search_reader",
+		"reader-password": testReaderPassword,
+	}
+}
+
+func TestParseExternalDBSecretParsesAllFields(t *testing.T) {
+	data := validExternalDBData()
+
+	config, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.NoError(t, err)
+	assert.Equal(t, "pg.example.com", config.Host)
+	assert.Equal(t, "5432", config.Port)
+	assert.Equal(t, "searchdb", config.Database)
+	assert.Equal(t, "search_writer", config.WriterUser)
+	assert.Equal(t, testWriterPassword, config.WriterPassword)
+	assert.Equal(t, "search_reader", config.ReaderUser)
+	assert.Equal(t, testReaderPassword, config.ReaderPassword)
+}
+
+// The default applies only when the key is absent.
+func TestParseExternalDBSecretDefaultsPortWhenKeyAbsent(t *testing.T) {
+	data := validExternalDBData()
+	delete(data, "database-port")
+
+	config, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.NoError(t, err)
+	assert.Equal(t, defaultExternalDBPort, config.Port)
+}
+
+func TestParseExternalDBSecretDefaultsPortWhenKeyAbsentFromStringData(t *testing.T) {
+	data := validExternalDBData()
+	delete(data, "database-port")
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: "test-namespace"},
+		StringData: data,
+	}
+
+	config, err := parseExternalDBSecret(secret)
+
+	assert.NoError(t, err)
+	assert.Equal(t, defaultExternalDBPort, config.Port)
+}
+
+// A present-but-empty database-port is a mistake, not a request for the default:
+// silently falling back to 5432 would hide a broken Secret.
+func TestParseExternalDBSecretRejectsEmptyPort(t *testing.T) {
+	data := validExternalDBData()
+	data["database-port"] = ""
+
+	config, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.Nil(t, config)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "database-port")
+}
+
+// Presence is resolved against StringData too when Data does not carry the key.
+func TestParseExternalDBSecretRejectsEmptyPortInStringData(t *testing.T) {
+	data := validExternalDBData()
+	data["database-port"] = ""
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: "test-namespace"},
+		StringData: data,
+	}
+
+	config, err := parseExternalDBSecret(secret)
+
+	assert.Nil(t, config)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "database-port")
+}
+
+// Data wins over StringData for the same key, including for presence checks.
+func TestParseExternalDBSecretPrefersDataOverStringData(t *testing.T) {
+	secret := externalDBSecret(validExternalDBData())
+	secret.Data["database-port"] = []byte("6432")
+	secret.StringData = map[string]string{"database-port": "5433"}
+
+	config, err := parseExternalDBSecret(secret)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "6432", config.Port)
+}
+
+func TestParseExternalDBSecretAcceptsNonDefaultPort(t *testing.T) {
+	data := validExternalDBData()
+	data["database-port"] = "6432"
+
+	config, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.NoError(t, err)
+	assert.Equal(t, "6432", config.Port)
+}
+
+func TestParseExternalDBSecretReadsStringData(t *testing.T) {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: "test-namespace"},
+		StringData: validExternalDBData(),
+	}
+
+	config, err := parseExternalDBSecret(secret)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "search_writer", config.WriterUser)
+}
+
+// Secret values are used verbatim. Trimming credentials would silently change a
+// password that legitimately contains leading or trailing whitespace, turning a
+// valid Secret into an authentication failure the customer cannot explain.
+func TestParseExternalDBSecretPreservesCredentialWhitespace(t *testing.T) {
+	padded := "  " + testWriterPassword + "  "
+	data := validExternalDBData()
+	data["writer-password"] = padded
+
+	config, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.NoError(t, err)
+	assert.Equal(t, padded, config.WriterPassword)
+}
+
+func TestParseExternalDBSecretRejectsNilSecret(t *testing.T) {
+	config, err := parseExternalDBSecret(nil)
+
+	assert.Nil(t, config)
+	assert.Error(t, err)
+}
+
+func TestParseExternalDBSecretReportsAllMissingRequiredKeys(t *testing.T) {
+	config, err := parseExternalDBSecret(externalDBSecret(map[string]string{}))
+
+	assert.Nil(t, config)
+	assert.Error(t, err)
+	for _, key := range []string{
+		"database-host", "database-name",
+		"writer-user", "writer-password",
+		"reader-user", "reader-password",
+	} {
+		assert.Contains(t, err.Error(), key, "error should name every missing required key")
+	}
+	assert.NotContains(t, err.Error(), "database-port", "database-port is optional")
+}
+
+func TestParseExternalDBSecretRejectsEmptyRequiredValue(t *testing.T) {
+	for _, key := range []string{"database-host", "database-name", "reader-password"} {
+		data := validExternalDBData()
+		data[key] = ""
+
+		config, err := parseExternalDBSecret(externalDBSecret(data))
+
+		assert.Nil(t, config, "empty %q should be rejected", key)
+		assert.Error(t, err, "empty %q should be rejected", key)
+		assert.Contains(t, err.Error(), key)
+	}
+}
+
+func TestParseExternalDBSecretRejectsInvalidPort(t *testing.T) {
+	for _, port := range []string{"abc", "0", "70000", "-1", "54 32", "5432.0"} {
+		data := validExternalDBData()
+		data["database-port"] = port
+
+		config, err := parseExternalDBSecret(externalDBSecret(data))
+
+		assert.Nil(t, config, "port %q should be rejected", port)
+		assert.Error(t, err, "port %q should be rejected", port)
+		assert.Contains(t, err.Error(), "database-port")
+		assert.NotContains(t, err.Error(), port, "error must not echo the offending value")
+	}
+}
+
+// Errors are surfaced in logs and CR status, so they name keys only.
+func TestParseExternalDBSecretErrorsDoNotEchoCredentials(t *testing.T) {
+	data := validExternalDBData()
+	data["database-port"] = "notaport"
+	data["writer-password"] = "sup3r-s3cret" // #nosec G101 - test fixture, not a real credential
+
+	_, err := parseExternalDBSecret(externalDBSecret(data))
+
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), "sup3r-s3cret")
+}
+
+// The operator must never mount a customer-owned secret through CR env vars.
+// operatorManagedSecrets stays limited to secrets the operator itself creates.
+func TestExternalDBSecretIsNotOperatorManaged(t *testing.T) {
+	_, ok := operatorManagedSecrets["my-external-pg"]
+	assert.False(t, ok)
+}
+
+func TestValidateExternalPostgresVersion(t *testing.T) {
+	if err := validateExternalPostgresVersion(150009); err == nil {
+		t.Fatal("expected PostgreSQL 15.9 to be rejected")
+	}
+
+	for _, version := range []int{160000, 160015} {
+		if err := validateExternalPostgresVersion(version); err != nil {
+			t.Errorf("expected server_version_num %d to be accepted: %v", version, err)
+		}
+	}
+}
+
+func TestReconcilerValidateExternalPostgres(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	delete(secret.Data, "database-host")
+
+	cl := fake.NewClientBuilder().WithObjects(secret).Build()
+	r := &SearchReconciler{Client: cl, APIReader: cl}
+	instance := &searchv1alpha1.Search{}
+	instance.Namespace = "other-namespace"
+
+	// No external Secret configured.
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.NoError(t, err)
+
+	// The Secret is in a different namespace.
+	instance.Spec.ExternalDBInstance = secret.Name
+	db, err = r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.ErrorContains(t, err, "get external PostgreSQL Secret")
+
+	// The Secret exists in this namespace but is missing a required key.
+	instance.Namespace = secret.Namespace
+	db, err = r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.ErrorContains(t, err, "database-host")
+
+	// An explicitly empty optional key is a mistake, not a request for the default.
+	secret.Data["database-host"] = []byte("pg.example.com")
+	secret.Data["database-port"] = []byte("")
+	assert.NoError(t, r.Update(ctx, secret))
+	db, err = r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.ErrorContains(t, err, "database-port")
+}
+
+// searchInstance returns a Search CR carrying the given status conditions.
+func searchInstance(namespace string, conditions ...metav1.Condition) *searchv1alpha1.Search {
+	return &searchv1alpha1.Search{
+		TypeMeta:   metav1.TypeMeta{Kind: "Search"},
+		ObjectMeta: metav1.ObjectMeta{Name: OperatorName, Namespace: namespace},
+		Status:     searchv1alpha1.SearchStatus{Conditions: conditions},
+	}
+}
+
+// statusReconciler returns a reconciler whose fake client can write the Search status subresource.
+func statusReconciler(t *testing.T, instance *searchv1alpha1.Search) *SearchReconciler {
+	t.Helper()
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(instance).WithObjects(instance).Build()
+	return &SearchReconciler{Client: cl, Scheme: s}
+}
+
+// storedCondition reads a condition back from the API to confirm it was persisted,
+// rather than only mutated in memory.
+func storedCondition(t *testing.T, r *SearchReconciler, instance *searchv1alpha1.Search,
+	conditionType string) *metav1.Condition {
+	t.Helper()
+	stored := &searchv1alpha1.Search{}
+	key := types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}
+	if err := r.Get(context.Background(), key, stored); err != nil {
+		t.Fatalf("unable to read back the Search CR: %v", err)
+	}
+	for i, condition := range stored.Status.Conditions {
+		if condition.Type == conditionType {
+			return &stored.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
+func storedResourceVersion(t *testing.T, r *SearchReconciler, instance *searchv1alpha1.Search) string {
+	t.Helper()
+	stored := &searchv1alpha1.Search{}
+	key := types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}
+	if err := r.Get(context.Background(), key, stored); err != nil {
+		t.Fatalf("unable to read back the Search CR: %v", err)
+	}
+	return stored.ResourceVersion
+}
+
+func TestReportExternalDBStatusFailureSetsConditionFalse(t *testing.T) {
+	instance := searchInstance("test-namespace")
+	r := statusReconciler(t, instance)
+
+	_, validationErr := parseExternalDBSecret(externalDBSecret(map[string]string{}))
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.Equal(t, metav1.ConditionFalse, condition.Status)
+	assert.Equal(t, reasonExternalDBValidationFailed, condition.Reason)
+	assert.Contains(t, condition.Message, "Failed to validate external PostgreSQL.")
+	assert.Contains(t, condition.Message, "database-host")
+	assert.Contains(t, condition.Message, "writer-password")
+}
+
+// Credentials must not be exposed in the Search CR status.
+func TestReportExternalDBStatusDoesNotLeakCredentials(t *testing.T) {
+	instance := searchInstance("test-namespace")
+	r := statusReconciler(t, instance)
+
+	data := validExternalDBData()
+	data["database-port"] = "notaport"
+	_, validationErr := parseExternalDBSecret(externalDBSecret(data))
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.NotContains(t, condition.Message, testWriterPassword)
+	assert.NotContains(t, condition.Message, testReaderPassword)
+}
+
+func TestReportExternalDBStatusSuccessSetsConditionTrue(t *testing.T) {
+	instance := searchInstance("test-namespace")
+	r := statusReconciler(t, instance)
+
+	db, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
+	assert.NoError(t, err)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, db, nil))
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.Equal(t, metav1.ConditionTrue, condition.Status)
+	assert.Equal(t, "None", condition.Reason)
+}
+
+func TestReportExternalDBStatusRemovesConditionWhenNotConfigured(t *testing.T) {
+	unrelated := metav1.Condition{
+		Type: CONDITION_GLOBAL_SEARCH, Status: metav1.ConditionTrue,
+		Reason: "None", Message: "None", LastTransitionTime: metav1.Now(),
+	}
+	stale := metav1.Condition{
+		Type: CONDITION_EXTERNAL_DB, Status: metav1.ConditionFalse,
+		Reason: reasonExternalDBValidationFailed, Message: "Failed to validate external PostgreSQL.",
+		LastTransitionTime: metav1.Now(),
+	}
+	instance := searchInstance("test-namespace", unrelated, stale)
+	r := statusReconciler(t, instance)
+
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, nil))
+
+	assert.Nil(t, storedCondition(t, r, instance, CONDITION_EXTERNAL_DB))
+	assert.NotNil(t, storedCondition(t, r, instance, CONDITION_GLOBAL_SEARCH),
+		"unrelated conditions must be preserved")
+}
+
+// Reconciles are frequent, so an unchanged outcome must not write the status on every pass.
+func TestReportExternalDBStatusDoesNotRewriteUnchangedCondition(t *testing.T) {
+	instance := searchInstance("test-namespace")
+	r := statusReconciler(t, instance)
+
+	_, validationErr := parseExternalDBSecret(externalDBSecret(map[string]string{}))
+
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
+	afterFirst := storedResourceVersion(t, r, instance)
+
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, validationErr))
+	assert.Equal(t, afterFirst, storedResourceVersion(t, r, instance))
+
+	db, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
+	assert.NoError(t, err)
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, db, nil))
+	assert.NotEqual(t, afterFirst, storedResourceVersion(t, r, instance))
+}
+
+func TestReportExternalDBStatusIsSilentWhenNotConfigured(t *testing.T) {
+	instance := searchInstance("test-namespace")
+	r := statusReconciler(t, instance)
+	before := storedResourceVersion(t, r, instance)
+
+	require.NoError(t, r.reportExternalDBStatus(context.Background(), instance, nil, nil))
+
+	assert.Nil(t, storedCondition(t, r, instance, CONDITION_EXTERNAL_DB))
+	assert.Equal(t, before, storedResourceVersion(t, r, instance))
+}
+
+// externalDBReconciler builds a reconciler able to run a full Reconcile over the given objects.
+func externalDBReconciler(t *testing.T, objs ...runtime.Object) *SearchReconciler {
+	t.Helper()
+	return externalDBReconcilerWithInterceptor(t, interceptor.Funcs{}, objs...)
+}
+
+func externalDBReconcilerWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ...runtime.Object) *SearchReconciler {
+	t.Helper()
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+	if err := addonv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("error adding addon scheme: %v", err)
+	}
+	if err := monitorv1.AddToScheme(s); err != nil {
+		t.Fatalf("error adding monitor scheme: %v", err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).
+		WithStatusSubresource(&searchv1alpha1.Search{}).WithRuntimeObjects(objs...).WithInterceptorFuncs(funcs).Build()
+	return &SearchReconciler{Client: cl, APIReader: cl, DynamicClient: fakeDynClient(), Scheme: s}
+}
+
+func reconcileSearch(t *testing.T, r *SearchReconciler, namespace string) error {
+	t.Helper()
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: OperatorName, Namespace: namespace},
+	})
+	return err
+}
+
+// dbHostEnv returns the DB_HOST value of a deployment's first container.
+func dbHostEnv(t *testing.T, r *SearchReconciler, name, namespace string) string {
+	t.Helper()
+	deploy := &appsv1.Deployment{}
+	key := types.NamespacedName{Name: name, Namespace: namespace}
+	if err := r.Get(context.Background(), key, deploy); err != nil {
+		t.Fatalf("unable to get deployment %s: %v", name, err)
+	}
+	for _, env := range deploy.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "DB_HOST" {
+			return env.Value
+		}
+	}
+	return ""
+}
+
+// storedDeploymentSpec returns a snapshot of the persisted deployment spec.
+func storedDeploymentSpec(t *testing.T, r *SearchReconciler, name, namespace string) appsv1.DeploymentSpec {
+	t.Helper()
+	deploy := &appsv1.Deployment{}
+	key := types.NamespacedName{Name: name, Namespace: namespace}
+	if err := r.Get(context.Background(), key, deploy); err != nil {
+		t.Fatalf("unable to get deployment %s: %v", name, err)
+	}
+	return *deploy.Spec.DeepCopy()
+}
+
+// dbDeployment uses a distinct image to detect unintended deployment updates.
+func dbDeployment(name, namespace, dbHost string) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"name": name}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"name": name}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:  name,
+					Image: "registry.example.com/" + name,
+					Env:   []corev1.EnvVar{{Name: "DB_HOST", Value: dbHost}},
+				}}},
+			},
+		},
+	}
+}
+
+// internalDBHost is the in-cluster PostgreSQL Service the Indexer and API point at by default.
+func internalDBHost(namespace string) string {
+	return "search-postgres." + namespace + ".svc"
+}
+
+// On a first install with an unusable external Secret, Search must not deploy the Indexer or
+// the API against the internal database.
+func TestReconcileExternalDBFailureSkipsIndexerAndAPI(t *testing.T) {
+	namespace := "test-external-db-initial"
+	instance := searchInstance(namespace)
+	instance.Spec.ExternalDBInstance = "missing-external-pg"
+	r := externalDBReconciler(t, instance)
+
+	err := reconcileSearch(t, r, namespace)
+	assert.ErrorContains(t, err, "get external PostgreSQL Secret",
+		"the validation error must drive the requeue")
+
+	for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+		getErr := r.Get(context.Background(),
+			types.NamespacedName{Name: name, Namespace: namespace}, &appsv1.Deployment{})
+		assert.True(t, apierrors.IsNotFound(getErr),
+			"%s must not be deployed while external PostgreSQL is unusable", name)
+	}
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.Equal(t, metav1.ConditionFalse, condition.Status)
+	assert.Equal(t, reasonExternalDBValidationFailed, condition.Reason)
+}
+
+// Preserve existing external database configuration when validation fails.
+func TestReconcileExternalDBFailureDoesNotFallBackToInternal(t *testing.T) {
+	namespace := "test-external-db-existing"
+	instance := searchInstance(namespace)
+	instance.Spec.ExternalDBInstance = "my-external-pg"
+
+	secret := externalDBSecret(validExternalDBData())
+	secret.Namespace = namespace
+	delete(secret.Data, "writer-password")
+
+	r := externalDBReconciler(t, instance, secret,
+		dbDeployment(indexerDeploymentName, namespace, "pg.example.com"),
+		dbDeployment(apiDeploymentName, namespace, "pg.example.com"))
+
+	specsBefore := map[string]appsv1.DeploymentSpec{}
+	for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+		specsBefore[name] = storedDeploymentSpec(t, r, name, namespace)
+	}
+
+	err := reconcileSearch(t, r, namespace)
+	assert.ErrorContains(t, err, "writer-password")
+
+	for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+		assert.Equal(t, "pg.example.com", dbHostEnv(t, r, name, namespace),
+			"%s must not be reverted to the internal database", name)
+		assert.Equal(t, specsBefore[name], storedDeploymentSpec(t, r, name, namespace),
+			"%s must be left untouched while external PostgreSQL is unusable", name)
+	}
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.Equal(t, metav1.ConditionFalse, condition.Status)
+	assert.Contains(t, condition.Message, "writer-password")
+}
+
+// Validation failures also block unrelated deployment updates, such as image changes.
+func TestReconcileExternalDBFailureLeavesInternalDeploymentsUnchanged(t *testing.T) {
+	namespace := "test-external-db-internal-existing"
+	instance := searchInstance(namespace)
+	instance.Spec.ExternalDBInstance = "my-external-pg"
+
+	data := validExternalDBData()
+	delete(data, "reader-user")
+	delete(data, "reader-password")
+	secret := externalDBSecret(data)
+	secret.Namespace = namespace
+
+	r := externalDBReconciler(t, instance, secret,
+		dbDeployment(indexerDeploymentName, namespace, internalDBHost(namespace)),
+		dbDeployment(apiDeploymentName, namespace, internalDBHost(namespace)))
+
+	specsBefore := map[string]appsv1.DeploymentSpec{}
+	for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+		specsBefore[name] = storedDeploymentSpec(t, r, name, namespace)
+	}
+
+	err := reconcileSearch(t, r, namespace)
+	assert.ErrorContains(t, err, "reader-user")
+	assert.ErrorContains(t, err, "reader-password")
+
+	for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+		assert.Equal(t, internalDBHost(namespace), dbHostEnv(t, r, name, namespace),
+			"%s must stay on the internal database", name)
+		assert.Equal(t, specsBefore[name], storedDeploymentSpec(t, r, name, namespace),
+			"%s must be left untouched while external PostgreSQL is unusable", name)
+	}
+
+	condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+	if condition == nil {
+		t.Fatal("expected the ExternalDatabaseReady condition to be set")
+	}
+	assert.Equal(t, metav1.ConditionFalse, condition.Status)
+	assert.Equal(t, reasonExternalDBValidationFailed, condition.Reason)
+	assert.Contains(t, condition.Message, "reader-user")
+	assert.Contains(t, condition.Message, "reader-password")
+}
+
+func TestReconcileRetriesExternalDBStatusWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldStatus  metav1.ConditionStatus
+		wantStatus metav1.ConditionStatus
+		configured bool
+		invalid    bool
+	}{
+		{name: "enable", oldStatus: metav1.ConditionFalse, wantStatus: metav1.ConditionTrue, configured: true},
+		{name: "disable", oldStatus: metav1.ConditionTrue},
+		{name: "reject", oldStatus: metav1.ConditionTrue, wantStatus: metav1.ConditionFalse, configured: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			namespace := "test-db-status-" + tc.name
+			instance := searchInstance(namespace, metav1.Condition{
+				Type: CONDITION_EXTERNAL_DB, Status: tc.oldStatus, Reason: "Test", LastTransitionTime: metav1.Now(),
+			})
+			secret := externalDBSecret(validExternalDBData())
+			secret.Namespace = namespace
+			if tc.configured {
+				instance.Spec.ExternalDBInstance = secret.Name
+			}
+			if tc.invalid {
+				delete(secret.Data, externalDBWriterPasswordKey)
+			}
+			writeErr := errors.New("injected status write failure")
+			failWrite := true
+			r := externalDBReconcilerWithInterceptor(t, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object,
+					opts ...client.SubResourceUpdateOption) error {
+					if _, ok := obj.(*searchv1alpha1.Search); ok && subResource == "status" && failWrite {
+						failWrite = false
+						return writeErr
+					}
+					return cl.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+			}, instance, secret,
+				dbDeployment(indexerDeploymentName, namespace, "previous.example.com"),
+				dbDeployment(apiDeploymentName, namespace, "previous.example.com"))
+			r.validateExternalDBConn = func(context.Context, *ExternalDBConfig) error { return nil }
+
+			err := reconcileSearch(t, r, namespace)
+			assert.ErrorIs(t, err, writeErr, "controller-runtime must retry the failed status write")
+			if tc.invalid {
+				assert.ErrorContains(t, err, externalDBWriterPasswordKey, "keep the validation error too")
+			}
+			if condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB); assert.NotNil(t, condition) {
+				assert.Equal(t, tc.oldStatus, condition.Status, "the failed write must not leak into later status updates")
+			}
+			wantHost := internalDBHost(namespace)
+			if tc.invalid {
+				wantHost = "previous.example.com"
+			} else if tc.configured {
+				wantHost = string(secret.Data[externalDBHostKey])
+			}
+			for _, name := range []string{indexerDeploymentName, apiDeploymentName} {
+				assert.Equal(t, wantHost, dbHostEnv(t, r, name, namespace), "%s must follow the validation result", name)
+			}
+
+			err = reconcileSearch(t, r, namespace)
+			if tc.invalid {
+				assert.ErrorContains(t, err, externalDBWriterPasswordKey)
+				assert.NotErrorIs(t, err, writeErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			condition := storedCondition(t, r, instance, CONDITION_EXTERNAL_DB)
+			if tc.wantStatus == "" {
+				assert.Nil(t, condition, "the retry must remove the stale condition")
+			} else if assert.NotNil(t, condition) {
+				assert.Equal(t, tc.wantStatus, condition.Status, "the retry must persist the correct condition")
+			}
+		})
+	}
+}
+
+// --- External PostgreSQL validation caching -------------------------------
+
+// countingValidator returns a connection validator that records how many times
+// it ran and returns errs[n] on the nth call (nil once errs is exhausted).
+func countingValidator(calls *int, errs ...error) func(context.Context, *ExternalDBConfig) error {
+	return func(context.Context, *ExternalDBConfig) error {
+		index := *calls
+		*calls++
+		if index < len(errs) {
+			return errs[index]
+		}
+		return nil
+	}
+}
+
+// cachingReconciler returns a reconciler wired to a counting validator and
+// preloaded with the given objects.
+func cachingReconciler(calls *int, errs []error, objects ...client.Object) *SearchReconciler {
+	cl := fake.NewClientBuilder().WithObjects(objects...).Build()
+	return &SearchReconciler{
+		Client:                 cl,
+		APIReader:              cl,
+		validateExternalDBConn: countingValidator(calls, errs...),
+	}
+}
+
+func externalDBInstance(namespace, secretName string) *searchv1alpha1.Search {
+	instance := &searchv1alpha1.Search{}
+	instance.Namespace = namespace
+	instance.Spec.ExternalDBInstance = secretName
+	return instance
+}
+
+func TestExternalDBValidationIsCachedForUnchangedSecret(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	for i := 0; i < 3; i++ {
+		db, err := r.validateExternalPostgres(ctx, instance)
+		assert.NoError(t, err)
+		assert.NotNil(t, db, "config must still be returned on a cache hit")
+		assert.Equal(t, "pg.example.com", db.Host)
+	}
+
+	assert.Equal(t, 1, calls, "unchanged Secret must be validated only once")
+}
+
+func TestExternalDBValidationRerunsWhenSecretChanges(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	_, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+
+	secret.Data["database-name"] = []byte("search2")
+	assert.NoError(t, r.Update(ctx, secret))
+
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "search2", db.Database)
+	assert.Equal(t, 2, calls, "a changed Secret must be revalidated")
+}
+
+func TestExternalDBValidationRerunsAfterTTLExpires(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	_, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+
+	// Age the cached result past the TTL.
+	r.externalDBCache.mu.Lock()
+	r.externalDBCache.validatedAt = time.Now().Add(-externalDBValidationTTL - time.Second)
+	r.externalDBCache.mu.Unlock()
+
+	_, err = r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, calls, "an expired result must be revalidated")
+}
+
+func TestExternalDBValidationRerunsAfterFailure(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, []error{errors.New("connection refused")}, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db, "a failed validation must not return a usable config")
+	assert.ErrorContains(t, err, "connection refused")
+
+	db, err = r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.NotNil(t, db)
+	assert.Equal(t, 2, calls, "a failed validation must never be cached")
+}
+
+func TestExternalDBValidationRerunsWhenSecretSwitches(t *testing.T) {
+	ctx := context.Background()
+	first := externalDBSecret(validExternalDBData())
+	second := externalDBSecret(validExternalDBData())
+	second.Name = "other-external-pg"
+	second.Data["database-host"] = []byte("pg2.example.com")
+
+	calls := 0
+	r := cachingReconciler(&calls, nil, first, second)
+	instance := externalDBInstance(first.Namespace, first.Name)
+
+	_, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+
+	instance.Spec.ExternalDBInstance = second.Name
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "pg2.example.com", db.Host)
+	assert.Equal(t, 2, calls, "switching to a different Secret must revalidate")
+}
+
+func TestExternalDBValidationRevalidatesAfterExternalDBRemoved(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	_, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+
+	// External PostgreSQL is removed from the CR.
+	instance.Spec.ExternalDBInstance = ""
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, calls, "removing the config must not trigger validation")
+
+	// Re-enabling it must validate again rather than reuse the stale result.
+	instance.Spec.ExternalDBInstance = secret.Name
+	_, err = r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, calls, "re-enabling must revalidate")
+}
+
+func TestExternalDBValidationRevalidatesAfterSecretDeleted(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	_, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+
+	assert.NoError(t, r.Delete(ctx, secret))
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db)
+	assert.ErrorContains(t, err, "get external PostgreSQL Secret")
+
+	recreated := externalDBSecret(validExternalDBData())
+	assert.NoError(t, r.Create(ctx, recreated))
+	_, err = r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, calls, "a recreated Secret must be revalidated")
+}
+
+// --- Uncached Secret reads -------------------------------------------------
+
+// strippedSecret mimics what the manager's Secret cache transform stores:
+// identity is preserved, Data and StringData are dropped.
+func strippedSecret(secret *corev1.Secret) *corev1.Secret {
+	stripped := secret.DeepCopy()
+	stripped.Data = nil
+	stripped.StringData = nil
+	return stripped
+}
+
+func TestValidateExternalPostgresRequiresUncachedReader(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := &SearchReconciler{
+		Client:                 fake.NewClientBuilder().WithObjects(secret).Build(),
+		validateExternalDBConn: countingValidator(&calls),
+	}
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.Nil(t, db, "must not validate without an uncached reader")
+	assert.ErrorContains(t, err, "uncached reader")
+	assert.Equal(t, 0, calls, "must not dial the database without an uncached reader")
+}
+
+// The manager's Secret cache strips Data, so the customer Secret must be read
+// straight from the API server.
+func TestValidateExternalPostgresBypassesCachedClient(t *testing.T) {
+	ctx := context.Background()
+	secret := externalDBSecret(validExternalDBData())
+	calls := 0
+	r := &SearchReconciler{
+		Client:                 fake.NewClientBuilder().WithObjects(strippedSecret(secret)).Build(),
+		APIReader:              fake.NewClientBuilder().WithObjects(secret).Build(),
+		validateExternalDBConn: countingValidator(&calls),
+	}
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	db, err := r.validateExternalPostgres(ctx, instance)
+	assert.NoError(t, err, "reading through the cached client would drop every key")
+	assert.NotNil(t, db)
+	assert.Equal(t, "pg.example.com", db.Host)
+	assert.Equal(t, 1, calls)
+}
+
+// --- Cache identity --------------------------------------------------------
+
+func TestExternalDBValidationCacheIdentity(t *testing.T) {
+	base := externalDBSecretIdentity{
+		namespace: "test-namespace", name: "my-external-pg", uid: "uid-1", resourceVersion: "7",
+	}
+
+	for _, tc := range []struct {
+		name  string
+		other externalDBSecretIdentity
+		hit   bool
+	}{
+		{"identical", base, true},
+		{"different namespace", externalDBSecretIdentity{"other-ns", "my-external-pg", "uid-1", "7"}, false},
+		{"different name", externalDBSecretIdentity{"test-namespace", "other-pg", "uid-1", "7"}, false},
+		{"recreated with same name and revision",
+			externalDBSecretIdentity{"test-namespace", "my-external-pg", "uid-2", "7"}, false},
+		{"edited", externalDBSecretIdentity{"test-namespace", "my-external-pg", "uid-1", "8"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &externalDBValidationCache{}
+			cache.record(base, time.Now())
+			assert.Equal(t, tc.hit, cache.valid(tc.other, time.Now()))
+		})
+	}
+}
+
+func TestExternalDBValidationCacheRejectsEmptyIdentity(t *testing.T) {
+	cache := &externalDBValidationCache{}
+	assert.False(t, cache.valid(externalDBSecretIdentity{}, time.Now()),
+		"an empty cache must never report a hit")
+}
+
+// --- Mapped watch on the referenced customer Secret ------------------------
+
+func TestMapExternalDBSecret(t *testing.T) {
+	namespace := "test-namespace"
+	instance := searchInstance(namespace)
+	instance.Spec.ExternalDBInstance = "my-external-pg"
+
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+	r := &SearchReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).WithObjects(instance).Build(),
+		Scheme: s,
+	}
+
+	secretIn := func(name, ns string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+	}
+
+	t.Run("referenced Secret enqueues the Search CR", func(t *testing.T) {
+		got := r.mapExternalDBSecret(context.Background(), secretIn("my-external-pg", namespace))
+		assert.Equal(t, []reconcile.Request{{
+			NamespacedName: types.NamespacedName{Name: OperatorName, Namespace: namespace},
+		}}, got)
+	})
+
+	t.Run("unrelated Secret is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBSecret(context.Background(), secretIn("search-postgres", namespace)))
+	})
+
+	t.Run("operator-managed Secret is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBSecret(context.Background(), secretIn(apiReadonlySecretName, namespace)))
+	})
+
+	t.Run("same name in another namespace is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBSecret(context.Background(), secretIn("my-external-pg", "other-ns")))
+	})
+}
+
+func TestMapExternalDBSecretIgnoresSearchWithoutExternalDB(t *testing.T) {
+	namespace := "test-namespace"
+	instance := searchInstance(namespace) // no externalDBInstance set
+
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+	r := &SearchReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).WithObjects(instance).Build(),
+		Scheme: s,
+	}
+
+	// An empty externalDBInstance must not match a Secret with an empty name.
+	assert.Empty(t, r.mapExternalDBSecret(context.Background(),
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "", Namespace: namespace}}))
+	assert.Empty(t, r.mapExternalDBSecret(context.Background(),
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: namespace}}))
+}
+
+// --- External PostgreSQL TLS ----------------------------------------------
+
+// testCAPEM returns a self-signed CA certificate in PEM form.
+func testCAPEM(t *testing.T) string {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "search-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestParseExternalDBSecretCACert(t *testing.T) {
+	validCA := testCAPEM(t)
+
+	t.Run("absent key falls back to system trust", func(t *testing.T) {
+		config, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
+		assert.NoError(t, err)
+		assert.Empty(t, config.CACert, "no CA means the system trust store")
+	})
+
+	t.Run("valid CA is accepted", func(t *testing.T) {
+		data := validExternalDBData()
+		data[externalDBCAKey] = validCA
+		config, err := parseExternalDBSecret(externalDBSecret(data))
+		assert.NoError(t, err)
+		assert.Equal(t, validCA, config.CACert)
+	})
+
+	t.Run("explicitly empty CA is rejected", func(t *testing.T) {
+		data := validExternalDBData()
+		data[externalDBCAKey] = ""
+		_, err := parseExternalDBSecret(externalDBSecret(data))
+		assert.ErrorContains(t, err, externalDBCAKey)
+	})
+
+	t.Run("invalid CA is rejected", func(t *testing.T) {
+		data := validExternalDBData()
+		data[externalDBCAKey] = "-----BEGIN CERTIFICATE-----\nnot-a-certificate\n-----END CERTIFICATE-----"
+		_, err := parseExternalDBSecret(externalDBSecret(data))
+		assert.ErrorContains(t, err, externalDBCAKey)
+	})
+
+	t.Run("CA errors do not echo the certificate", func(t *testing.T) {
+		data := validExternalDBData()
+		data[externalDBCAKey] = "totally bogus content"
+		_, err := parseExternalDBSecret(externalDBSecret(data))
+		if assert.Error(t, err) {
+			assert.NotContains(t, err.Error(), "totally bogus content")
+		}
+	})
+}
+
+func TestExternalDBConnConfigEnforcesVerifyFull(t *testing.T) {
+	db := &ExternalDBConfig{
+		Host: "pg.example.com", Port: "5432", Database: "search",
+		WriterUser: "writer-1", WriterPassword: testWriterPassword,
+		ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
+	}
+
+	connConfig, err := externalDBConnConfig(db)
+	assert.NoError(t, err)
+
+	assert.NotNil(t, connConfig.TLSConfig, "TLS must never be disabled")
+	assert.False(t, connConfig.TLSConfig.InsecureSkipVerify,
+		"certificate verification must not be skipped")
+	assert.Equal(t, db.Host, connConfig.TLSConfig.ServerName,
+		"verify-full requires hostname verification")
+	assert.GreaterOrEqual(t, int(connConfig.TLSConfig.MinVersion), int(tls.VersionTLS12))
+	assert.Empty(t, connConfig.Fallbacks, "no plaintext fallback is permitted")
+	assert.Nil(t, connConfig.TLSConfig.RootCAs, "no CA means the system trust store")
+}
+
+func TestExternalDBConnConfigUsesProvidedCA(t *testing.T) {
+	db := &ExternalDBConfig{
+		Host: "pg.example.com", Port: "5432", Database: "search",
+		WriterUser: "writer-1", WriterPassword: testWriterPassword,
+		ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
+		CACert: testCAPEM(t),
+	}
+
+	connConfig, err := externalDBConnConfig(db)
+	assert.NoError(t, err)
+	assert.NotNil(t, connConfig.TLSConfig.RootCAs, "the customer CA must be trusted")
+	assert.False(t, connConfig.TLSConfig.InsecureSkipVerify)
+	assert.Equal(t, db.Host, connConfig.TLSConfig.ServerName)
+	assert.Empty(t, connConfig.Fallbacks)
+}
