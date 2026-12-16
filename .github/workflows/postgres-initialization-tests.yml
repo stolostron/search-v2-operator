@@ -1,12 +1,12 @@
 # Copyright Contributors to the Open Cluster Management project
 
-name: PostgreSQL regression
+name: Postgres initialization tests
 
 on:
   pull_request:
     paths:
       - 'controllers/postgres/*.sql'
-      - '.github/workflows/postgres-regression.yml'
+      - '.github/workflows/postgres-initialization-tests.yml'
 
 permissions:
   contents: read
