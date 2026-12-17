@@ -309,37 +309,40 @@ func externalDBConnConfig(db *ExternalDBConfig) (*pgx.ConnConfig, error) {
 // externalDBValidationTTL limits reuse of successful validation results.
 const externalDBValidationTTL = 10 * time.Minute
 
-// externalDBSecretIdentity identifies a specific Secret revision
-// using metadata only, without retaining credentials.
-type externalDBSecretIdentity struct {
-	namespace       string
-	name            string
-	uid             types.UID
-	resourceVersion string
+// externalDBValidationIdentity identifies what a validation ran against: the
+// Secret revision and, when one is referenced, the CA ConfigMap revision.
+// Metadata only, so no credentials are retained.
+type externalDBValidationIdentity struct {
+	namespace         string
+	name              string
+	uid               types.UID
+	resourceVersion   string
+	caUID             types.UID
+	caResourceVersion string
 }
 
 // externalDBValidationCache stores the last successful validation.
 // Concurrent cache misses may trigger duplicate connection checks.
 type externalDBValidationCache struct {
 	mu          sync.Mutex
-	identity    externalDBSecretIdentity
+	identity    externalDBValidationIdentity
 	validatedAt time.Time
 }
 
-// valid reports whether this exact Secret revision validated successfully
-// within the TTL.
-func (c *externalDBValidationCache) valid(id externalDBSecretIdentity, now time.Time) bool {
+// valid reports whether these exact inputs validated successfully within the
+// TTL.
+func (c *externalDBValidationCache) valid(id externalDBValidationIdentity, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.identity == (externalDBSecretIdentity{}) || c.identity != id {
+	if c.identity == (externalDBValidationIdentity{}) || c.identity != id {
 		return false
 	}
 	return now.Sub(c.validatedAt) < externalDBValidationTTL
 }
 
 // record stores a successful validation.
-func (c *externalDBValidationCache) record(id externalDBSecretIdentity, now time.Time) {
+func (c *externalDBValidationCache) record(id externalDBValidationIdentity, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -353,7 +356,7 @@ func (c *externalDBValidationCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.identity = externalDBSecretIdentity{}
+	c.identity = externalDBValidationIdentity{}
 	c.validatedAt = time.Time{}
 }
 
@@ -392,6 +395,13 @@ func (r *SearchReconciler) validateExternalPostgres(
 		return nil, err
 	}
 
+	identity := externalDBValidationIdentity{
+		namespace:       secret.Namespace,
+		name:            secret.Name,
+		uid:             secret.UID,
+		resourceVersion: secret.ResourceVersion,
+	}
+
 	// Resolve the customer-owned CA before the cache check so a missing or
 	// unusable ConfigMap is reported on every reconcile, not only on a miss.
 	if db.CAConfigMap != "" {
@@ -410,13 +420,10 @@ func (r *SearchReconciler) validateExternalPostgres(
 			return nil, caErr
 		}
 		db.CACert = caPEM
-	}
 
-	identity := externalDBSecretIdentity{
-		namespace:       secret.Namespace,
-		name:            secret.Name,
-		uid:             secret.UID,
-		resourceVersion: secret.ResourceVersion,
+		// The Secret's revision does not change when the bundle rotates.
+		identity.caUID = caConfigMap.UID
+		identity.caResourceVersion = caConfigMap.ResourceVersion
 	}
 
 	if r.externalDBCache.valid(identity, time.Now()) {
