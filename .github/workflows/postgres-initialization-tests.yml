@@ -1,0 +1,58 @@
+# Copyright Contributors to the Open Cluster Management project
+
+name: Postgres initialization tests
+
+on:
+  pull_request:
+    paths:
+      - 'controllers/postgres/*.sql'
+      - '.github/workflows/postgres-initialization-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  search-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: search_test
+          POSTGRES_PASSWORD: search_test
+          POSTGRES_DB: search_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U search_test -d search_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Test Search schema and triggers
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGUSER: search_test
+          PGPASSWORD: search_test
+          PGDATABASE: search_test
+        shell: bash
+        run: |
+          output=$(mktemp)
+          trap 'rm -f "$output"' EXIT
+          LC_ALL=C psql -X --no-password --set=ON_ERROR_STOP=1 \
+            --file=controllers/postgres/intercluster_edges_test.sql | tee "$output"
+          for operation in INSERT UPDATE DELETE; do
+            if ! grep -F 'Asynchronous notification "search_resources_notify"' "$output" |
+                grep -E '"uid"[[:space:]]*:[[:space:]]*"notification-fixture"' |
+                grep -E "\"operation\"[[:space:]]*:[[:space:]]*\"$operation\"" >/dev/null; then
+              echo "Missing $operation notification for notification-fixture" >&2
+              exit 1
+            fi
+          done
