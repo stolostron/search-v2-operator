@@ -1893,7 +1893,7 @@ func externalDBTestInstance() *searchv1alpha1.Search {
 	instance.Spec.ExternalDBInstance = "search-external-pg"
 
 	customEnv := []corev1.EnvVar{
-		{Name: "DB_SSL_VERIFY_FULL", Value: "false"},
+		{Name: "DB_SSL_MODE", Value: "disable"},
 		{Name: "DB_SSLROOTCERT", Value: "/tmp/attacker.crt"},
 		{Name: "CUSTOM_DSN", Value: "postgres://$(DB_HOST):$(DB_PORT)"},
 	}
@@ -1925,7 +1925,7 @@ func TestExternalDBTLSEnv(t *testing.T) {
 	instance := externalDBTestInstance()
 	db := &ExternalDBConfig{
 		Host: "pg-$(HOSTNAME)", Port: "6432", Database: "searchtest",
-		CACert: "-----BEGIN CERTIFICATE-----\nnot-validated-here\n-----END CERTIFICATE-----",
+		SSLMode: externalDBSSLModeVerifyFull, CAConfigMap: "search-external-pg-ca",
 	}
 
 	for _, tc := range deploymentsUnderTest(instance, db) {
@@ -1934,8 +1934,8 @@ func TestExternalDBTLSEnv(t *testing.T) {
 			env := envByName(container.Env)
 
 			assert.Equal(t, "pg-$$(HOSTNAME)", env["DB_HOST"].Value)
-			assert.Equal(t, "true", env["DB_SSL_VERIFY_FULL"].Value)
-			assert.Nil(t, env["DB_SSL_VERIFY_FULL"].ValueFrom)
+			assert.Equal(t, "verify-full", env["DB_SSL_MODE"].Value)
+			assert.Nil(t, env["DB_SSL_MODE"].ValueFrom)
 			assert.Equal(t, "/sslcert-ca/ca.crt", env["DB_SSLROOTCERT"].Value)
 
 			counts := make(map[string]int)
@@ -1950,7 +1950,7 @@ func TestExternalDBTLSEnv(t *testing.T) {
 
 			for i, entry := range container.Env {
 				switch entry.Name {
-				case "DB_SSL_VERIFY_FULL", "DB_SSLROOTCERT":
+				case "DB_SSL_MODE", "DB_SSLROOTCERT":
 					assert.Equal(t, 1, counts[entry.Name], "%s should appear exactly once", entry.Name)
 					assert.Less(t, i, customIndex, "%s must precede custom env vars", entry.Name)
 				}
@@ -1964,11 +1964,43 @@ func TestExternalDBTLSEnv(t *testing.T) {
 	}
 }
 
-// Only ca.crt is projected from the customer-owned Secret.
+// The configured sslmode reaches both workloads verbatim, and an unset mode
+// falls back to the default rather than to an empty DB_SSL_MODE.
+func TestExternalDBSSLModeEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+		want string
+	}{
+		{"require", externalDBSSLModeRequire, "require"},
+		{"verify-ca", externalDBSSLModeVerifyCA, "verify-ca"},
+		{"verify-full", externalDBSSLModeVerifyFull, "verify-full"},
+		{"unset defaults to require", "", "require"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := externalDBTestInstance()
+			db := &ExternalDBConfig{
+				Host: "external-postgres", Port: "6432", Database: "searchtest", SSLMode: tc.mode,
+			}
+
+			for _, workload := range deploymentsUnderTest(instance, db) {
+				t.Run(workload.name, func(t *testing.T) {
+					env := envByName(workload.deployment.Spec.Template.Spec.Containers[0].Env)
+					assert.Equal(t, tc.want, env["DB_SSL_MODE"].Value)
+					assert.Nil(t, env["DB_SSL_MODE"].ValueFrom)
+				})
+			}
+		})
+	}
+}
+
+// Only ca.crt is projected, and from the customer-owned ConfigMap rather than
+// the Secret holding the credentials.
 func TestExternalDBCAVolume(t *testing.T) {
 	instance := externalDBTestInstance()
 	db := &ExternalDBConfig{
-		Host: "external-postgres", Port: "6432", Database: "searchtest", CACert: "pem",
+		Host: "external-postgres", Port: "6432", Database: "searchtest",
+		SSLMode: externalDBSSLModeVerifyFull, CAConfigMap: "search-external-pg-ca",
 	}
 
 	for _, tc := range deploymentsUnderTest(instance, db) {
@@ -1977,10 +2009,11 @@ func TestExternalDBCAVolume(t *testing.T) {
 
 			volume := findVolume(pod.Volumes, externalDBCAVolumeName)
 			require.NotNil(t, volume, "the CA volume must be present")
-			require.NotNil(t, volume.Secret)
-			assert.Equal(t, instance.Spec.ExternalDBInstance, volume.Secret.SecretName)
-			assert.Equal(t, []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, volume.Secret.Items,
-				"only ca.crt may be projected, never the credential keys")
+			require.Nil(t, volume.Secret, "the CA must not come from the credential Secret")
+			require.NotNil(t, volume.ConfigMap)
+			assert.Equal(t, db.CAConfigMap, volume.ConfigMap.Name)
+			assert.Equal(t, []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, volume.ConfigMap.Items,
+				"only ca.crt may be projected")
 
 			mount := findVolumeMount(pod.Containers[0].VolumeMounts, externalDBCAVolumeName)
 			require.NotNil(t, mount, "the CA mount must be present")
@@ -1997,14 +2030,17 @@ func TestExternalDBCAVolume(t *testing.T) {
 // without setting DB_SSLROOTCERT or mounting a CA volume.
 func TestExternalDBWithoutCA(t *testing.T) {
 	instance := externalDBTestInstance()
-	db := &ExternalDBConfig{Host: "external-postgres", Port: "6432", Database: "searchtest"}
+	db := &ExternalDBConfig{
+		Host: "external-postgres", Port: "6432", Database: "searchtest",
+		SSLMode: externalDBSSLModeVerifyFull,
+	}
 
 	for _, tc := range deploymentsUnderTest(instance, db) {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := tc.deployment.Spec.Template.Spec
 			env := envByName(pod.Containers[0].Env)
 
-			assert.Equal(t, "true", env["DB_SSL_VERIFY_FULL"].Value)
+			assert.Equal(t, "verify-full", env["DB_SSL_MODE"].Value)
 			_, present := env["DB_SSLROOTCERT"]
 			assert.False(t, present, "DB_SSLROOTCERT must be unset so the system trust store is used")
 
@@ -2024,8 +2060,8 @@ func TestInternalDBRejectsTLSEnvOverrides(t *testing.T) {
 			pod := tc.deployment.Spec.Template.Spec
 			env := envByName(pod.Containers[0].Env)
 
-			_, enabled := env["DB_SSL_VERIFY_FULL"]
-			assert.False(t, enabled, "internal mode must not set DB_SSL_VERIFY_FULL")
+			_, enabled := env["DB_SSL_MODE"]
+			assert.False(t, enabled, "internal mode must not set DB_SSL_MODE")
 			_, rootCert := env["DB_SSLROOTCERT"]
 			assert.False(t, rootCert, "internal mode must not set DB_SSLROOTCERT")
 

@@ -912,10 +912,8 @@ const (
 )
 
 // externalDBTLSEnvVars are derived from the external database configuration.
-// They are removed from custom env in both modes so they cannot be overridden.
-var externalDBTLSEnvVars = []string{"DB_SSL_VERIFY_FULL", "DB_SSLROOTCERT"}
+var externalDBTLSEnvVars = []string{"DB_SSL_MODE", "DB_SSLROOTCERT"}
 
-// removeEnvVars deletes the named variables from env.
 func removeEnvVars(env []corev1.EnvVar, names ...string) []corev1.EnvVar {
 	return slices.DeleteFunc(env, func(entry corev1.EnvVar) bool {
 		return slices.Contains(names, entry.Name)
@@ -939,7 +937,7 @@ func setExternalPostgresEnv(
 		newEnvVar("DB_NAME", strings.ReplaceAll(db.Database, "$", "$$")),
 		newSecretEnvVar("DB_USER", userKey, secretName),
 		newSecretEnvVar("DB_PASS", passwordKey, secretName),
-		newEnvVar("DB_SSL_VERIFY_FULL", "true"),
+		newEnvVar("DB_SSL_MODE", externalDBSSLMode(db)),
 	}
 	if useExternalDBCA(db) {
 		dbEnv = append(dbEnv, newEnvVar("DB_SSLROOTCERT", externalDBCAPath))
@@ -947,14 +945,14 @@ func setExternalPostgresEnv(
 	return append(dbEnv, env...)
 }
 
-// externalDBCAVolume projects only ca.crt from the customer-owned Secret.
-func externalDBCAVolume(secretName string) corev1.Volume {
+// externalDBCAVolume projects only ca.crt from the customer-owned ConfigMap.
+func externalDBCAVolume(configMapName string) corev1.Volume {
 	return corev1.Volume{
 		Name: externalDBCAVolumeName,
 		VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName: secretName,
-				Items:      []corev1.KeyToPath{{Key: externalDBCAKey, Path: externalDBCAKey}},
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
+				Items:                []corev1.KeyToPath{{Key: externalDBCAKey, Path: externalDBCAKey}},
 			},
 		},
 	}
@@ -968,7 +966,6 @@ func externalDBCAVolumeMount() corev1.VolumeMount {
 	}
 }
 
-// useExternalDBCA reports whether the external Secret provides a CA to mount.
 func useExternalDBCA(db *ExternalDBConfig) bool {
-	return db != nil && db.CACert != ""
+	return db != nil && db.CAConfigMap != ""
 }

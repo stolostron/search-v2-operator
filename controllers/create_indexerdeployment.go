@@ -88,7 +88,7 @@ func (r *SearchReconciler) IndexerDeployment(instance *searchv1alpha1.Search,
 	}
 	if useExternalDBCA(externalDB) {
 		indexerContainer.VolumeMounts = append(indexerContainer.VolumeMounts, externalDBCAVolumeMount())
-		volumes = append(volumes, externalDBCAVolume(instance.Spec.ExternalDBInstance))
+		volumes = append(volumes, externalDBCAVolume(externalDB.CAConfigMap))
 	}
 	indexerContainer.ImagePullPolicy = getImagePullPolicy(deploymentName, instance)
 	indexerContainer.SecurityContext = getContainerSecurityContext()
