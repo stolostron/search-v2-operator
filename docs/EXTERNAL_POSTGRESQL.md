@@ -1,16 +1,19 @@
 # External PostgreSQL for Search
 
-> **Support status:** External PostgreSQL is not supported in Development Preview. This guide describes the upstream operator implementation from [PR #963](https://github.com/stolostron/search-v2-operator/pull/963) and [PR #967](https://github.com/stolostron/search-v2-operator/pull/967); it does not imply support in a product release.
+> **Support status:**  Development Preview. Not supported in a product release.
 
-Set `spec.externalDBInstance` on the hub's `Search` resource to point the Search Indexer and Search API at an external PostgreSQL database. Both components use the same host, port, and database, but the Indexer uses a writer account and the API uses a reader account. If the field is unset, Search uses its internal PostgreSQL instance.
+ACM admins can configure the Search operator to use an external PostgreSQL instance. 
+
+Set `spec.externalDBInstance` on the hub's `Search` resource to point the components to an external PostgreSQL database managed by your organization.
 
 ## Prerequisites
 
-- Provision PostgreSQL 16 or later and create the target database. Make sure the Search operator, Indexer, and API on the hub can resolve and reach the database endpoint.
-- Provision two PostgreSQL login roles. The Indexer needs read/write access to Search data; the API needs read-only access. Prepare the Search schema and role grants separately. The operator checks that both accounts can connect, but does not verify their permissions on the Search schema.
-- Configure the server for TLS 1.2 or later. The operator verifies the server certificate chain and checks that the certificate matches `database-host`. For a private CA, provide its PEM bundle in `ca.crt`; otherwise the operator uses its system trust store. This check does not configure TLS verification in the Indexer or API pods. Workload TLS verification is tracked separately in [ACM-53062](https://redhat.atlassian.net/browse/ACM-53062).
+- Provision PostgreSQL 16 or later. Make sure the ACM hub can resolve and reach the database endpoint.
+- Provision two PostgreSQL login roles for `writer-user` and `reader-user`.
+- Create a database and initialize the schema, tables, and triggers.
+- Configure the server for TLS 1.2 or later. The operator verifies the server certificate chain and checks that the certificate matches `database-host`. For a private CA, provide its PEM bundle in `ca.crt`; otherwise the operator uses its system trust store.
 
-## Configure Search
+## Configure Search Operator
 
 1. Create an `Opaque` Secret in the same namespace as the `Search` resource. The operator reads the Secret but does not create, modify, or own it.
 
@@ -18,10 +21,10 @@ Set `spec.externalDBInstance` on the hub's `Search` resource to point the Search
    | --- | --- | --- |
    | `database-host` | Yes | PostgreSQL hostname, without a scheme or port. |
    | `database-name` | Yes | Target database name. |
-   | `writer-user` | Yes | Indexer login role. |
-   | `writer-password` | Yes | Password for the Indexer role. |
-   | `reader-user` | Yes | Search API login role. |
-   | `reader-password` | Yes | Password for the Search API role. |
+   | `writer-user` | Yes | Writer login role name. (Used by indexer) |
+   | `writer-password` | Yes | Password for the writer role. |
+   | `reader-user` | Yes | Reader login role. (used by search API) |
+   | `reader-password` | Yes | Password for the reader role. |
    | `database-port` | No | Defaults to `5432` if omitted. If set, use an integer from `1` to `65535`; an empty value is invalid. |
    | `ca.crt` | No | PEM-encoded CA bundle for the operator's TLS validation. Omit it to use system trust. An empty bundle or one with no parseable certificates is invalid. |
 
