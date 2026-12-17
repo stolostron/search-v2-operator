@@ -72,6 +72,8 @@ func (r *SearchReconciler) IndexerDeployment(instance *searchv1alpha1.Search,
 			indexerContainer.Env, externalDB, instance.Spec.ExternalDBInstance,
 			externalDBWriterUserKey, externalDBWriterPasswordKey,
 		)
+	} else {
+		indexerContainer.Env = removeEnvVars(indexerContainer.Env, externalDBTLSEnvVars...)
 	}
 	indexerContainer.Resources = getResourceRequirements(deploymentName, instance)
 	volumes := []corev1.Volume{
@@ -83,6 +85,10 @@ func (r *SearchReconciler) IndexerDeployment(instance *searchv1alpha1.Search,
 				},
 			},
 		},
+	}
+	if useExternalDBCA(externalDB) {
+		indexerContainer.VolumeMounts = append(indexerContainer.VolumeMounts, externalDBCAVolumeMount())
+		volumes = append(volumes, externalDBCAVolume(externalDB.CAConfigMap))
 	}
 	indexerContainer.ImagePullPolicy = getImagePullPolicy(deploymentName, instance)
 	indexerContainer.SecurityContext = getContainerSecurityContext()

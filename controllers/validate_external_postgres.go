@@ -48,8 +48,23 @@ const (
 	externalDBReaderUserKey     = "reader-user"
 	externalDBReaderPasswordKey = "reader-password" // #nosec G101 - this is a secret key name, not a password
 
-	// Optional PEM CA bundle. Defaults to the system trust store when absent.
+	// Optional PostgreSQL sslmode. Defaults to "require".
+	externalDBSSLModeKey = "db-ssl-mode"
+
+	// Optional name of a customer-owned ConfigMap in the same namespace.
+	externalDBCAConfigMapKey = "ca-configmap"
+
+	// Key holding the PEM CA bundle inside the referenced ConfigMap.
 	externalDBCAKey = "ca.crt"
+)
+
+// Supported sslmode values. These match the modes accepted by search-indexer
+// and search-v2-api, which reject anything else at startup. Modes that permit
+// a plaintext connection (disable, allow, prefer) are intentionally excluded.
+const (
+	externalDBSSLModeRequire    = "require"
+	externalDBSSLModeVerifyCA   = "verify-ca"
+	externalDBSSLModeVerifyFull = "verify-full"
 )
 
 const defaultExternalDBPort = "5432"
@@ -71,8 +86,9 @@ type ExternalDBConfig struct {
 	ReaderUser     string
 	ReaderPassword string
 
-	// CACert contains the optional PEM CA bundle.
-	CACert string
+	SSLMode     string // SSL mode shared by the operator and workloads.
+	CAConfigMap string // Optional customer-provided CA ConfigMap.
+	CACert      string // Resolved PEM bundle for connection validation.
 }
 
 // externalDBSecretLookup reads a key from the Secret, preferring Data and falling
@@ -157,18 +173,74 @@ func parseExternalDBSecret(secret *corev1.Secret) (*ExternalDBConfig, error) {
 		}
 	}
 
-	// The CA is optional, but a key the customer did set must be usable. An
-	// explicitly empty or unparseable value is a mistake: silently falling back
-	// to the system trust store would quietly weaken verification.
-	if caPEM, caSet := externalDBSecretLookup(secret, externalDBCAKey); caSet {
-		if _, err := externalDBCertPool(caPEM); err != nil {
-			return nil, fmt.Errorf("external database secret %q has an invalid %q: %w",
-				secret.GetName(), externalDBCAKey, err)
+	// Omitting the mode selects the default. A key the customer did set must
+	// name a supported mode: silently falling back would quietly change how
+	// much the server certificate is trusted.
+	mode, modeSet := externalDBSecretLookup(secret, externalDBSSLModeKey)
+	config.SSLMode = externalDBSSLModeRequire
+	if modeSet {
+		switch mode {
+		case externalDBSSLModeRequire, externalDBSSLModeVerifyCA, externalDBSSLModeVerifyFull:
+			config.SSLMode = mode
+		default:
+			return nil, fmt.Errorf("external database secret %q has an invalid %q: must be one of %q, %q, or %q",
+				secret.GetName(), externalDBSSLModeKey,
+				externalDBSSLModeRequire, externalDBSSLModeVerifyCA, externalDBSSLModeVerifyFull)
 		}
-		config.CACert = caPEM
+	}
+
+	// The CA reference is optional, but a key the customer did set must name a
+	// ConfigMap. An explicitly empty value is a mistake, not a request for the
+	// system trust store.
+	if caConfigMap, caSet := externalDBSecretLookup(secret, externalDBCAConfigMapKey); caSet {
+		if strings.TrimSpace(caConfigMap) == "" {
+			return nil, fmt.Errorf("external database secret %q has an invalid %q: the ConfigMap name is empty",
+				secret.GetName(), externalDBCAConfigMapKey)
+		}
+		config.CAConfigMap = caConfigMap
 	}
 
 	return config, nil
+}
+
+// externalDBSSLMode returns the configured sslmode, defaulting to require.
+// Normalizing here keeps an unset value from reaching the connection settings.
+func externalDBSSLMode(db *ExternalDBConfig) string {
+	if db == nil || db.SSLMode == "" {
+		return externalDBSSLModeRequire
+	}
+	return db.SSLMode
+}
+
+// externalDBVerificationMode returns the guarantees the validation connection
+// must meet. pgconn natively treats require with a CA as verify-ca, so the
+// operator's preflight check must do the same as the workloads will.
+func externalDBVerificationMode(db *ExternalDBConfig) string {
+	mode := externalDBSSLMode(db)
+	if mode == externalDBSSLModeRequire && db.CACert != "" {
+		return externalDBSSLModeVerifyCA
+	}
+	return mode
+}
+
+// externalDBCAFromConfigMap reads and validates the PEM CA bundle from the
+// customer-owned ConfigMap. Errors name only the ConfigMap and its key.
+func externalDBCAFromConfigMap(cm *corev1.ConfigMap) (string, error) {
+	caPEM, ok := cm.Data[externalDBCAKey]
+	if !ok {
+		if raw, binary := cm.BinaryData[externalDBCAKey]; binary {
+			caPEM, ok = string(raw), true
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("external database CA ConfigMap %q is missing required key %q",
+			cm.GetName(), externalDBCAKey)
+	}
+	if _, err := externalDBCertPool(caPEM); err != nil {
+		return "", fmt.Errorf("external database CA ConfigMap %q has an invalid %q: %w",
+			cm.GetName(), externalDBCAKey, err)
+	}
+	return caPEM, nil
 }
 
 // externalDBCertPool builds a trust store from a PEM CA bundle. Errors describe
@@ -185,18 +257,23 @@ func externalDBCertPool(caPEM string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// externalDBConnConfig builds a verified TLS connection configuration.
-// Uses the system trust store when no custom CA is provided.
+// externalDBConnConfig builds the connection configuration using pgx's
+// native TLS settings and an optional custom CA.
 func externalDBConnConfig(db *ExternalDBConfig) (*pgx.ConnConfig, error) {
 	port, err := strconv.Atoi(db.Port)
 	if err != nil || port < 1 || port > 65535 {
 		return nil, errors.New("invalid external PostgreSQL port")
 	}
 
+	// Resolve the effective SSL mode because the custom CA is supplied
+	// in memory. Ignore any ambient PGSSLROOTCERT setting.
 	endpoint := url.URL{
-		Scheme:   "postgresql",
-		Host:     net.JoinHostPort(db.Host, strconv.Itoa(port)),
-		RawQuery: "sslmode=verify-full",
+		Scheme: "postgresql",
+		Host:   net.JoinHostPort(db.Host, strconv.Itoa(port)),
+		RawQuery: url.Values{
+			"sslmode":     []string{externalDBVerificationMode(db)},
+			"sslrootcert": []string{""},
+		}.Encode(),
 	}
 
 	poolConfig, err := pgxpool.ParseConfig(endpoint.String())
@@ -204,23 +281,26 @@ func externalDBConnConfig(db *ExternalDBConfig) (*pgx.ConnConfig, error) {
 		return nil, errors.New("could not parse external PostgreSQL connection settings")
 	}
 
-	// A nil RootCAs means the system trust store.
-	var roots *x509.CertPool
+	connConfig := poolConfig.ConnConfig
+	connConfig.Database = db.Database
+
+	// Reject connections without TLS, including Unix sockets.
+	if connConfig.TLSConfig == nil {
+		return nil, errors.New("external PostgreSQL host does not accept a TLS connection")
+	}
+	connConfig.TLSConfig.MinVersion = tls.VersionTLS12
+
+	// pgx's verify-ca callback reads RootCAs at verification time,
+	// allowing the custom CA to be injected after parsing.
 	if db.CACert != "" {
-		roots, err = externalDBCertPool(db.CACert)
+		roots, err := externalDBCertPool(db.CACert)
 		if err != nil {
 			return nil, fmt.Errorf("invalid external PostgreSQL CA certificate: %w", err)
 		}
+		connConfig.TLSConfig.RootCAs = roots
 	}
 
-	connConfig := poolConfig.ConnConfig
-	connConfig.Database = db.Database
-	connConfig.TLSConfig = &tls.Config{
-		ServerName: db.Host,
-		RootCAs:    roots,
-		MinVersion: tls.VersionTLS12,
-	}
-	// Defensive: verify-full yields no fallbacks, so nothing may downgrade.
+	// Prevent fallback to an unencrypted connection.
 	connConfig.Fallbacks = nil
 
 	return connConfig, nil
@@ -229,37 +309,40 @@ func externalDBConnConfig(db *ExternalDBConfig) (*pgx.ConnConfig, error) {
 // externalDBValidationTTL limits reuse of successful validation results.
 const externalDBValidationTTL = 10 * time.Minute
 
-// externalDBSecretIdentity identifies a specific Secret revision
-// using metadata only, without retaining credentials.
-type externalDBSecretIdentity struct {
-	namespace       string
-	name            string
-	uid             types.UID
-	resourceVersion string
+// externalDBValidationIdentity identifies what a validation ran against: the
+// Secret revision and, when one is referenced, the CA ConfigMap revision.
+// Metadata only, so no credentials are retained.
+type externalDBValidationIdentity struct {
+	namespace         string
+	name              string
+	uid               types.UID
+	resourceVersion   string
+	caUID             types.UID
+	caResourceVersion string
 }
 
 // externalDBValidationCache stores the last successful validation.
 // Concurrent cache misses may trigger duplicate connection checks.
 type externalDBValidationCache struct {
 	mu          sync.Mutex
-	identity    externalDBSecretIdentity
+	identity    externalDBValidationIdentity
 	validatedAt time.Time
 }
 
-// valid reports whether this exact Secret revision validated successfully
-// within the TTL.
-func (c *externalDBValidationCache) valid(id externalDBSecretIdentity, now time.Time) bool {
+// valid reports whether these exact inputs validated successfully within the
+// TTL.
+func (c *externalDBValidationCache) valid(id externalDBValidationIdentity, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.identity == (externalDBSecretIdentity{}) || c.identity != id {
+	if c.identity == (externalDBValidationIdentity{}) || c.identity != id {
 		return false
 	}
 	return now.Sub(c.validatedAt) < externalDBValidationTTL
 }
 
 // record stores a successful validation.
-func (c *externalDBValidationCache) record(id externalDBSecretIdentity, now time.Time) {
+func (c *externalDBValidationCache) record(id externalDBValidationIdentity, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -273,7 +356,7 @@ func (c *externalDBValidationCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.identity = externalDBSecretIdentity{}
+	c.identity = externalDBValidationIdentity{}
 	c.validatedAt = time.Time{}
 }
 
@@ -312,11 +395,35 @@ func (r *SearchReconciler) validateExternalPostgres(
 		return nil, err
 	}
 
-	identity := externalDBSecretIdentity{
+	identity := externalDBValidationIdentity{
 		namespace:       secret.Namespace,
 		name:            secret.Name,
 		uid:             secret.UID,
 		resourceVersion: secret.ResourceVersion,
+	}
+
+	// Resolve the customer-owned CA before the cache check so a missing or
+	// unusable ConfigMap is reported on every reconcile, not only on a miss.
+	if db.CAConfigMap != "" {
+		caKey := types.NamespacedName{
+			Namespace: instance.Namespace,
+			Name:      db.CAConfigMap,
+		}
+		caConfigMap := &corev1.ConfigMap{}
+		if err := r.APIReader.Get(ctx, caKey, caConfigMap); err != nil {
+			r.externalDBCache.clear()
+			return nil, fmt.Errorf("get external PostgreSQL CA ConfigMap %s: %w", caKey, err)
+		}
+		caPEM, caErr := externalDBCAFromConfigMap(caConfigMap)
+		if caErr != nil {
+			r.externalDBCache.clear()
+			return nil, caErr
+		}
+		db.CACert = caPEM
+
+		// The Secret's revision does not change when the bundle rotates.
+		identity.caUID = caConfigMap.UID
+		identity.caResourceVersion = caConfigMap.ResourceVersion
 	}
 
 	if r.externalDBCache.valid(identity, time.Now()) {

@@ -12,9 +12,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	monitorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	searchv1alpha1 "github.com/stolostron/search-v2-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
@@ -778,6 +780,101 @@ func TestExternalDBValidationRerunsWhenSecretChanges(t *testing.T) {
 	assert.Equal(t, 2, calls, "a changed Secret must be revalidated")
 }
 
+// Editing a TLS key bumps the Secret's resourceVersion like any other write, so
+// the result cached for the previous revision must not be reused.
+func TestExternalDBValidationRerunsWhenTLSKeysChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		key    string
+		value  string
+		verify func(*testing.T, *ExternalDBConfig)
+	}{
+		{
+			name: "db-ssl-mode", key: externalDBSSLModeKey, value: externalDBSSLModeVerifyFull,
+			verify: func(t *testing.T, db *ExternalDBConfig) {
+				assert.Equal(t, externalDBSSLModeVerifyFull, db.SSLMode)
+			},
+		},
+		{
+			name: "ca-configmap", key: externalDBCAConfigMapKey, value: "search-external-pg-ca",
+			verify: func(t *testing.T, db *ExternalDBConfig) {
+				assert.Equal(t, "search-external-pg-ca", db.CAConfigMap)
+				assert.NotEmpty(t, db.CACert, "the referenced CA must be resolved")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			secret := externalDBSecret(validExternalDBData())
+			caConfigMap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "search-external-pg-ca", Namespace: secret.Namespace,
+				},
+				Data: map[string]string{externalDBCAKey: testCAPEM(t)},
+			}
+			calls := 0
+			r := cachingReconciler(&calls, nil, secret, caConfigMap)
+			instance := externalDBInstance(secret.Namespace, secret.Name)
+
+			_, err := r.validateExternalPostgres(ctx, instance)
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+
+			// A second pass without changes must reuse the cached result.
+			_, err = r.validateExternalPostgres(ctx, instance)
+			require.NoError(t, err)
+			require.Equal(t, 1, calls, "an unchanged Secret must not be revalidated")
+
+			secret.Data[tc.key] = []byte(tc.value)
+			require.NoError(t, r.Update(ctx, secret))
+
+			db, err := r.validateExternalPostgres(ctx, instance)
+			require.NoError(t, err)
+			assert.Equal(t, 2, calls, "a changed TLS key must be revalidated")
+			tc.verify(t, db)
+		})
+	}
+}
+
+// Rotating the CA bundle leaves the Secret untouched, so the cache must key on
+// the ConfigMap revision too or the operator keeps trusting the old bundle
+// until the TTL expires.
+func TestExternalDBValidationRerunsWhenCAConfigMapChanges(t *testing.T) {
+	ctx := context.Background()
+	data := validExternalDBData()
+	data[externalDBCAConfigMapKey] = "search-external-pg-ca"
+	secret := externalDBSecret(data)
+
+	firstCA := testCAPEM(t)
+	caConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "search-external-pg-ca", Namespace: secret.Namespace},
+		Data:       map[string]string{externalDBCAKey: firstCA},
+	}
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret, caConfigMap)
+	instance := externalDBInstance(secret.Namespace, secret.Name)
+
+	db, err := r.validateExternalPostgres(ctx, instance)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Equal(t, firstCA, db.CACert)
+
+	// An unchanged ConfigMap must still hit the cache.
+	_, err = r.validateExternalPostgres(ctx, instance)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls, "an unchanged CA must not be revalidated")
+
+	rotatedCA := testCAPEM(t)
+	require.NotEqual(t, firstCA, rotatedCA)
+	caConfigMap.Data[externalDBCAKey] = rotatedCA
+	require.NoError(t, r.Update(ctx, caConfigMap))
+
+	db, err = r.validateExternalPostgres(ctx, instance)
+	require.NoError(t, err)
+	assert.Equal(t, 2, calls, "a rotated CA bundle must be revalidated")
+	assert.Equal(t, rotatedCA, db.CACert, "the rotated bundle must be the one used")
+}
+
 func TestExternalDBValidationRerunsAfterTTLExpires(t *testing.T) {
 	ctx := context.Background()
 	secret := externalDBSecret(validExternalDBData())
@@ -932,21 +1029,33 @@ func TestValidateExternalPostgresBypassesCachedClient(t *testing.T) {
 // --- Cache identity --------------------------------------------------------
 
 func TestExternalDBValidationCacheIdentity(t *testing.T) {
-	base := externalDBSecretIdentity{
+	base := externalDBValidationIdentity{
 		namespace: "test-namespace", name: "my-external-pg", uid: "uid-1", resourceVersion: "7",
+		caUID: "ca-uid-1", caResourceVersion: "3",
+	}
+	with := func(mutate func(*externalDBValidationIdentity)) externalDBValidationIdentity {
+		other := base
+		mutate(&other)
+		return other
 	}
 
 	for _, tc := range []struct {
 		name  string
-		other externalDBSecretIdentity
+		other externalDBValidationIdentity
 		hit   bool
 	}{
 		{"identical", base, true},
-		{"different namespace", externalDBSecretIdentity{"other-ns", "my-external-pg", "uid-1", "7"}, false},
-		{"different name", externalDBSecretIdentity{"test-namespace", "other-pg", "uid-1", "7"}, false},
+		{"different namespace", with(func(i *externalDBValidationIdentity) { i.namespace = "other-ns" }), false},
+		{"different name", with(func(i *externalDBValidationIdentity) { i.name = "other-pg" }), false},
 		{"recreated with same name and revision",
-			externalDBSecretIdentity{"test-namespace", "my-external-pg", "uid-2", "7"}, false},
-		{"edited", externalDBSecretIdentity{"test-namespace", "my-external-pg", "uid-1", "8"}, false},
+			with(func(i *externalDBValidationIdentity) { i.uid = "uid-2" }), false},
+		{"edited", with(func(i *externalDBValidationIdentity) { i.resourceVersion = "8" }), false},
+		// The Secret is untouched when the customer rotates the CA bundle.
+		{"rotated CA bundle", with(func(i *externalDBValidationIdentity) { i.caResourceVersion = "4" }), false},
+		{"recreated CA ConfigMap", with(func(i *externalDBValidationIdentity) { i.caUID = "ca-uid-2" }), false},
+		{"CA reference dropped", with(func(i *externalDBValidationIdentity) {
+			i.caUID, i.caResourceVersion = "", ""
+		}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := &externalDBValidationCache{}
@@ -958,7 +1067,7 @@ func TestExternalDBValidationCacheIdentity(t *testing.T) {
 
 func TestExternalDBValidationCacheRejectsEmptyIdentity(t *testing.T) {
 	cache := &externalDBValidationCache{}
-	assert.False(t, cache.valid(externalDBSecretIdentity{}, time.Now()),
+	assert.False(t, cache.valid(externalDBValidationIdentity{}, time.Now()),
 		"an empty cache must never report a hit")
 }
 
@@ -1022,17 +1131,296 @@ func TestMapExternalDBSecretIgnoresSearchWithoutExternalDB(t *testing.T) {
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "my-external-pg", Namespace: namespace}}))
 }
 
+// --- Mapped watch on the referenced customer CA ConfigMap -----------------
+
+func TestMapExternalDBCAConfigMap(t *testing.T) {
+	namespace := "test-namespace"
+	instance := searchInstance(namespace)
+	instance.Spec.ExternalDBInstance = "my-external-pg"
+
+	data := validExternalDBData()
+	data[externalDBCAConfigMapKey] = "search-external-pg-ca"
+	secret := externalDBSecret(data)
+	secret.Namespace = namespace
+
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+	// The manager's cache strips Data and StringData from Secrets, so only the
+	// uncached reader can see the CA reference.
+	r := &SearchReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).
+			WithObjects(instance, strippedSecret(secret)).Build(),
+		APIReader: fake.NewClientBuilder().WithScheme(s).WithObjects(secret).Build(),
+		Scheme:    s,
+	}
+
+	configMapIn := func(name, ns string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+	}
+
+	t.Run("referenced CA ConfigMap enqueues the Search CR", func(t *testing.T) {
+		got := r.mapExternalDBCAConfigMap(context.Background(),
+			configMapIn("search-external-pg-ca", namespace))
+		assert.Equal(t, []reconcile.Request{{
+			NamespacedName: types.NamespacedName{Name: OperatorName, Namespace: namespace},
+		}}, got)
+	})
+
+	// Deletion is mapped like any other change to the CA.
+	t.Run("a deleted CA ConfigMap enqueues the Search CR", func(t *testing.T) {
+		deleted := configMapIn("search-external-pg-ca", namespace)
+		deleted.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		got := r.mapExternalDBCAConfigMap(context.Background(), deleted)
+		assert.Equal(t, []reconcile.Request{{
+			NamespacedName: types.NamespacedName{Name: OperatorName, Namespace: namespace},
+		}}, got)
+	})
+
+	t.Run("the stripped cached Secret is not enough", func(t *testing.T) {
+		cachedOnly := &SearchReconciler{Client: r.Client, APIReader: r.Client, Scheme: s}
+		assert.Empty(t, cachedOnly.mapExternalDBCAConfigMap(context.Background(),
+			configMapIn("search-external-pg-ca", namespace)),
+			"a Secret without Data carries no CA reference")
+	})
+
+	t.Run("no uncached reader is configured", func(t *testing.T) {
+		noReader := &SearchReconciler{Client: r.Client, Scheme: s}
+		assert.Empty(t, noReader.mapExternalDBCAConfigMap(context.Background(),
+			configMapIn("search-external-pg-ca", namespace)))
+	})
+
+	t.Run("unrelated ConfigMap is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(),
+			configMapIn("search-indexer-config", namespace)))
+	})
+
+	t.Run("same name in another namespace is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(),
+			configMapIn("search-external-pg-ca", "other-ns")))
+	})
+
+	t.Run("an unnamed ConfigMap is ignored", func(t *testing.T) {
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(), configMapIn("", namespace)))
+	})
+}
+
+// A Secret without a ca-configmap key must not match a ConfigMap, and a Search
+// CR without an external DB must not be enqueued at all.
+func TestMapExternalDBCAConfigMapWithoutCAReference(t *testing.T) {
+	namespace := "test-namespace"
+	withExternalDB := searchInstance(namespace)
+	withExternalDB.Spec.ExternalDBInstance = "my-external-pg"
+
+	secret := externalDBSecret(validExternalDBData()) // no ca-configmap key
+	secret.Namespace = namespace
+
+	s := scheme.Scheme
+	if err := searchv1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatalf("error adding search scheme: %v", err)
+	}
+
+	t.Run("Secret without a CA reference", func(t *testing.T) {
+		r := &SearchReconciler{
+			Client: fake.NewClientBuilder().WithScheme(s).
+				WithObjects(withExternalDB, strippedSecret(secret)).Build(),
+			APIReader: fake.NewClientBuilder().WithScheme(s).WithObjects(secret).Build(),
+			Scheme:    s,
+		}
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(),
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: "search-external-pg-ca", Namespace: namespace}}))
+	})
+
+	t.Run("Search CR without an external database", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(searchInstance(namespace)).Build()
+		r := &SearchReconciler{Client: cl, APIReader: cl, Scheme: s}
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(),
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: "search-external-pg-ca", Namespace: namespace}}))
+	})
+
+	t.Run("referenced Secret is missing", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(withExternalDB).Build()
+		r := &SearchReconciler{Client: cl, APIReader: cl, Scheme: s}
+		assert.Empty(t, r.mapExternalDBCAConfigMap(context.Background(),
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: "search-external-pg-ca", Namespace: namespace}}))
+	})
+}
+
 // --- External PostgreSQL TLS ----------------------------------------------
 
 // testCAPEM returns a self-signed CA certificate in PEM form.
 func testCAPEM(t *testing.T) string {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generating key: %v", err)
+	caPEM, _ := testCAIssuer(t)
+	return caPEM
+}
+
+func TestParseExternalDBSecretSSLMode(t *testing.T) {
+	t.Run("absent key defaults to require", func(t *testing.T) {
+		config, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
+		assert.NoError(t, err)
+		assert.Equal(t, externalDBSSLModeRequire, config.SSLMode)
+	})
+
+	for _, mode := range []string{
+		externalDBSSLModeRequire, externalDBSSLModeVerifyCA, externalDBSSLModeVerifyFull,
+	} {
+		t.Run("accepts "+mode, func(t *testing.T) {
+			data := validExternalDBData()
+			data[externalDBSSLModeKey] = mode
+			config, err := parseExternalDBSecret(externalDBSecret(data))
+			assert.NoError(t, err)
+			assert.Equal(t, mode, config.SSLMode)
+		})
 	}
-	template := &x509.Certificate{
+
+	// An empty value is explicitly set, so it is malformed rather than unset.
+	// The modes that permit a plaintext connection must never be accepted.
+	for _, invalid := range []string{"", " ", "disable", "allow", "prefer", "Verify-Full", "yes"} {
+		t.Run("rejects "+invalid, func(t *testing.T) {
+			data := validExternalDBData()
+			data[externalDBSSLModeKey] = invalid
+			_, err := parseExternalDBSecret(externalDBSecret(data))
+			assert.ErrorContains(t, err, externalDBSSLModeKey)
+		})
+	}
+}
+
+func TestParseExternalDBSecretCAConfigMap(t *testing.T) {
+	t.Run("absent key falls back to system trust", func(t *testing.T) {
+		config, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
+		assert.NoError(t, err)
+		assert.Empty(t, config.CAConfigMap, "no CA reference means the system trust store")
+		assert.Empty(t, config.CACert)
+	})
+
+	t.Run("a ConfigMap name is accepted", func(t *testing.T) {
+		data := validExternalDBData()
+		data[externalDBCAConfigMapKey] = "search-external-pg-ca"
+		config, err := parseExternalDBSecret(externalDBSecret(data))
+		assert.NoError(t, err)
+		assert.Equal(t, "search-external-pg-ca", config.CAConfigMap)
+	})
+
+	for _, invalid := range []string{"", "   "} {
+		t.Run("rejects an empty name", func(t *testing.T) {
+			data := validExternalDBData()
+			data[externalDBCAConfigMapKey] = invalid
+			_, err := parseExternalDBSecret(externalDBSecret(data))
+			assert.ErrorContains(t, err, externalDBCAConfigMapKey)
+		})
+	}
+}
+
+func TestExternalDBCAFromConfigMap(t *testing.T) {
+	validCA := testCAPEM(t)
+	configMap := func(data map[string]string, binary map[string][]byte) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "search-external-pg-ca", Namespace: "test-ns"},
+			Data:       data,
+			BinaryData: binary,
+		}
+	}
+
+	t.Run("valid CA from Data", func(t *testing.T) {
+		caPEM, err := externalDBCAFromConfigMap(configMap(map[string]string{externalDBCAKey: validCA}, nil))
+		assert.NoError(t, err)
+		assert.Equal(t, validCA, caPEM)
+	})
+
+	t.Run("valid CA from BinaryData", func(t *testing.T) {
+		caPEM, err := externalDBCAFromConfigMap(
+			configMap(nil, map[string][]byte{externalDBCAKey: []byte(validCA)}))
+		assert.NoError(t, err)
+		assert.Equal(t, validCA, caPEM)
+	})
+
+	t.Run("missing key is rejected", func(t *testing.T) {
+		_, err := externalDBCAFromConfigMap(configMap(map[string]string{"other": validCA}, nil))
+		assert.ErrorContains(t, err, externalDBCAKey)
+	})
+
+	t.Run("empty CA is rejected", func(t *testing.T) {
+		_, err := externalDBCAFromConfigMap(configMap(map[string]string{externalDBCAKey: ""}, nil))
+		assert.ErrorContains(t, err, externalDBCAKey)
+	})
+
+	t.Run("unparseable CA is rejected without echoing it", func(t *testing.T) {
+		_, err := externalDBCAFromConfigMap(
+			configMap(map[string]string{externalDBCAKey: "totally bogus content"}, nil))
+		if assert.Error(t, err) {
+			assert.NotContains(t, err.Error(), "totally bogus content")
+		}
+	})
+}
+
+// The validation connection must build the same TLS guarantees that
+// search-indexer and search-v2-api get from pgconn for the same mode.
+func TestExternalDBConnConfigPerMode(t *testing.T) {
+	validCA := testCAPEM(t)
+
+	for _, tc := range []struct {
+		name           string
+		mode           string
+		caCert         string
+		wantSkipVerify bool
+		wantCallback   bool
+		wantRoots      bool
+	}{
+		{"require without a CA does not verify", externalDBSSLModeRequire, "", true, false, false},
+		{"require with a CA behaves like verify-ca", externalDBSSLModeRequire, validCA, true, true, true},
+		{"verify-ca checks the chain only", externalDBSSLModeVerifyCA, "", true, true, false},
+		{"verify-ca trusts a custom CA", externalDBSSLModeVerifyCA, validCA, true, true, true},
+		{"verify-full checks the hostname", externalDBSSLModeVerifyFull, "", false, false, false},
+		{"verify-full trusts a custom CA", externalDBSSLModeVerifyFull, validCA, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &ExternalDBConfig{
+				Host: "pg.example.com", Port: "5432", Database: "search",
+				WriterUser: "writer-1", WriterPassword: testWriterPassword,
+				ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
+				SSLMode: tc.mode, CACert: tc.caCert,
+			}
+
+			connConfig, err := externalDBConnConfig(db)
+			require.NoError(t, err)
+			require.NotNil(t, connConfig.TLSConfig, "TLS must never be disabled")
+
+			assert.Equal(t, tc.wantSkipVerify, connConfig.TLSConfig.InsecureSkipVerify)
+			assert.Equal(t, tc.wantCallback, connConfig.TLSConfig.VerifyPeerCertificate != nil,
+				"verify-ca must verify the chain through a callback")
+			assert.Equal(t, tc.wantRoots, connConfig.TLSConfig.RootCAs != nil,
+				"a nil pool means the system trust store")
+			assert.Equal(t, db.Host, connConfig.TLSConfig.ServerName)
+			assert.GreaterOrEqual(t, int(connConfig.TLSConfig.MinVersion), int(tls.VersionTLS12))
+			assert.Empty(t, connConfig.Fallbacks, "no plaintext fallback is permitted")
+			assert.Equal(t, db.Database, connConfig.Database)
+		})
+	}
+
+	t.Run("an unset mode defaults to require", func(t *testing.T) {
+		db := &ExternalDBConfig{Host: "pg.example.com", Port: "5432", Database: "search"}
+		connConfig, err := externalDBConnConfig(db)
+		require.NoError(t, err)
+		require.NotNil(t, connConfig.TLSConfig)
+		assert.True(t, connConfig.TLSConfig.InsecureSkipVerify)
+		assert.Empty(t, connConfig.Fallbacks)
+	})
+}
+
+// testCAIssuer mints a CA and returns it in PEM form plus a function that
+// issues leaf certificates signed by it for an arbitrary host.
+func testCAIssuer(t *testing.T) (string, func(host string) []byte) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "search-test-ca"},
 		NotBefore:             time.Now().Add(-time.Hour),
@@ -1041,86 +1429,152 @@ func testCAPEM(t *testing.T) string {
 		KeyUsage:              x509.KeyUsageCertSign,
 		BasicConstraintsValid: true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("creating certificate: %v", err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
 
-func TestParseExternalDBSecretCACert(t *testing.T) {
-	validCA := testCAPEM(t)
-
-	t.Run("absent key falls back to system trust", func(t *testing.T) {
-		config, err := parseExternalDBSecret(externalDBSecret(validExternalDBData()))
-		assert.NoError(t, err)
-		assert.Empty(t, config.CACert, "no CA means the system trust store")
-	})
-
-	t.Run("valid CA is accepted", func(t *testing.T) {
-		data := validExternalDBData()
-		data[externalDBCAKey] = validCA
-		config, err := parseExternalDBSecret(externalDBSecret(data))
-		assert.NoError(t, err)
-		assert.Equal(t, validCA, config.CACert)
-	})
-
-	t.Run("explicitly empty CA is rejected", func(t *testing.T) {
-		data := validExternalDBData()
-		data[externalDBCAKey] = ""
-		_, err := parseExternalDBSecret(externalDBSecret(data))
-		assert.ErrorContains(t, err, externalDBCAKey)
-	})
-
-	t.Run("invalid CA is rejected", func(t *testing.T) {
-		data := validExternalDBData()
-		data[externalDBCAKey] = "-----BEGIN CERTIFICATE-----\nnot-a-certificate\n-----END CERTIFICATE-----"
-		_, err := parseExternalDBSecret(externalDBSecret(data))
-		assert.ErrorContains(t, err, externalDBCAKey)
-	})
-
-	t.Run("CA errors do not echo the certificate", func(t *testing.T) {
-		data := validExternalDBData()
-		data[externalDBCAKey] = "totally bogus content"
-		_, err := parseExternalDBSecret(externalDBSecret(data))
-		if assert.Error(t, err) {
-			assert.NotContains(t, err.Error(), "totally bogus content")
+	serial := int64(1)
+	issueLeaf := func(host string) []byte {
+		serial++
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		leafTemplate := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: host},
+			DNSNames:     []string{host},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
+		require.NoError(t, err)
+		return leafDER
+	}
+
+	return caPEM, issueLeaf
+}
+
+// externalDBTestConfig returns a connection configuration for the given mode
+// and CA, as the validation connection would build it.
+func externalDBTestConfig(t *testing.T, mode, caPEM string) *pgx.ConnConfig {
+	t.Helper()
+
+	connConfig, err := externalDBConnConfig(&ExternalDBConfig{
+		Host: "pg.example.com", Port: "5432", Database: "search",
+		WriterUser: "writer-1", WriterPassword: testWriterPassword,
+		ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
+		SSLMode: mode, CACert: caPEM,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, connConfig.TLSConfig, "TLS must never be disabled")
+	return connConfig
+}
+
+// verify-ca authenticates the issuer, not the name. The verification pgx
+// installs must accept any certificate that chains to the CA we injected,
+// including one issued for a different host, and reject anything else. This
+// exercises the configuration the validation connection actually uses, so it
+// also pins that injecting RootCAs after parsing reaches the verification.
+func TestExternalDBVerifyChain(t *testing.T) {
+	trustedCA, issueTrusted := testCAIssuer(t)
+	_, issueUntrusted := testCAIssuer(t)
+
+	connConfig := externalDBTestConfig(t, externalDBSSLModeVerifyCA, trustedCA)
+	verify := connConfig.TLSConfig.VerifyPeerCertificate
+	require.NotNil(t, verify, "verify-ca must verify the chain through a callback")
+
+	t.Run("a trusted chain is accepted", func(t *testing.T) {
+		assert.NoError(t, verify([][]byte{issueTrusted("pg.example.com")}, nil))
+	})
+
+	t.Run("a hostname mismatch is accepted for a trusted chain", func(t *testing.T) {
+		assert.NoError(t, verify([][]byte{issueTrusted("someone-else.example.com")}, nil),
+			"verify-ca must not check the hostname")
+	})
+
+	t.Run("an untrusted chain is rejected", func(t *testing.T) {
+		err := verify([][]byte{issueUntrusted("pg.example.com")}, nil)
+		assert.Error(t, err, "a certificate from an unknown CA must not be trusted")
+	})
+
+	t.Run("an unparseable certificate is rejected", func(t *testing.T) {
+		err := verify([][]byte{[]byte("not a certificate")}, nil)
+		assert.Error(t, err)
+	})
+
+	t.Run("require with a CA verifies the same chain", func(t *testing.T) {
+		requireConfig := externalDBTestConfig(t, externalDBSSLModeRequire, trustedCA)
+		require.NotNil(t, requireConfig.TLSConfig.VerifyPeerCertificate)
+		assert.NoError(t, requireConfig.TLSConfig.VerifyPeerCertificate(
+			[][]byte{issueTrusted("pg.example.com")}, nil))
+		assert.Error(t, requireConfig.TLSConfig.VerifyPeerCertificate(
+			[][]byte{issueUntrusted("pg.example.com")}, nil))
+	})
+
+	// The reader connection is a Copy() of the writer's, which clones the TLS
+	// settings. The clone must keep verifying against the same CA.
+	t.Run("a copied configuration still verifies", func(t *testing.T) {
+		clone := connConfig.Copy()
+		require.NotNil(t, clone.TLSConfig.VerifyPeerCertificate)
+		assert.NotNil(t, clone.TLSConfig.RootCAs)
+		assert.NoError(t, clone.TLSConfig.VerifyPeerCertificate(
+			[][]byte{issueTrusted("pg.example.com")}, nil))
+		assert.Error(t, clone.TLSConfig.VerifyPeerCertificate(
+			[][]byte{issueUntrusted("pg.example.com")}, nil))
 	})
 }
 
-func TestExternalDBConnConfigEnforcesVerifyFull(t *testing.T) {
-	db := &ExternalDBConfig{
-		Host: "pg.example.com", Port: "5432", Database: "search",
-		WriterUser: "writer-1", WriterPassword: testWriterPassword,
-		ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
-	}
+// The CA comes from the referenced ConfigMap only. A PGSSLROOTCERT left in the
+// operator's environment must neither replace the trust store nor break the
+// connection settings.
+func TestExternalDBConnConfigIgnoresAmbientRootCert(t *testing.T) {
+	t.Setenv("PGSSLROOTCERT", filepath.Join(t.TempDir(), "does-not-exist.crt"))
 
-	connConfig, err := externalDBConnConfig(db)
-	assert.NoError(t, err)
+	trustedCA, issueTrusted := testCAIssuer(t)
 
-	assert.NotNil(t, connConfig.TLSConfig, "TLS must never be disabled")
-	assert.False(t, connConfig.TLSConfig.InsecureSkipVerify,
-		"certificate verification must not be skipped")
-	assert.Equal(t, db.Host, connConfig.TLSConfig.ServerName,
-		"verify-full requires hostname verification")
-	assert.GreaterOrEqual(t, int(connConfig.TLSConfig.MinVersion), int(tls.VersionTLS12))
-	assert.Empty(t, connConfig.Fallbacks, "no plaintext fallback is permitted")
-	assert.Nil(t, connConfig.TLSConfig.RootCAs, "no CA means the system trust store")
+	// Both cases also pin that the unreadable ambient path does not make
+	// ParseConfig fail: externalDBTestConfig requires it to succeed.
+	t.Run("no CA still means the system trust store", func(t *testing.T) {
+		connConfig := externalDBTestConfig(t, externalDBSSLModeVerifyFull, "")
+		assert.Nil(t, connConfig.TLSConfig.RootCAs)
+	})
+
+	t.Run("the configured CA is the trust store", func(t *testing.T) {
+		connConfig := externalDBTestConfig(t, externalDBSSLModeVerifyCA, trustedCA)
+		require.NotNil(t, connConfig.TLSConfig.VerifyPeerCertificate)
+		assert.NoError(t, connConfig.TLSConfig.VerifyPeerCertificate(
+			[][]byte{issueTrusted("pg.example.com")}, nil))
+	})
 }
 
-func TestExternalDBConnConfigUsesProvidedCA(t *testing.T) {
-	db := &ExternalDBConfig{
-		Host: "pg.example.com", Port: "5432", Database: "search",
+// A host pgx resolves to a Unix socket gets no TLS settings at all, which would
+// send the credentials in the clear.
+func TestExternalDBConnConfigRejectsUnixSocket(t *testing.T) {
+	_, err := externalDBConnConfig(&ExternalDBConfig{
+		Host: "/var/run/postgresql", Port: "5432", Database: "search",
 		WriterUser: "writer-1", WriterPassword: testWriterPassword,
 		ReaderUser: "reader-1", ReaderPassword: testReaderPassword,
-		CACert: testCAPEM(t),
-	}
+		SSLMode: externalDBSSLModeVerifyFull,
+	})
+	assert.ErrorContains(t, err, "does not accept a TLS connection")
+}
 
-	connConfig, err := externalDBConnConfig(db)
-	assert.NoError(t, err)
-	assert.NotNil(t, connConfig.TLSConfig.RootCAs, "the customer CA must be trusted")
-	assert.False(t, connConfig.TLSConfig.InsecureSkipVerify)
-	assert.Equal(t, db.Host, connConfig.TLSConfig.ServerName)
-	assert.Empty(t, connConfig.Fallbacks)
+// A referenced CA ConfigMap that does not exist must fail validation rather
+// than silently falling back to the system trust store.
+func TestExternalDBValidationMissingCAConfigMap(t *testing.T) {
+	ctx := context.Background()
+	data := validExternalDBData()
+	data[externalDBCAConfigMapKey] = "search-external-pg-ca"
+	secret := externalDBSecret(data)
+
+	calls := 0
+	r := cachingReconciler(&calls, nil, secret)
+
+	_, err := r.validateExternalPostgres(ctx, externalDBInstance(secret.Namespace, secret.Name))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "search-external-pg-ca")
+	assert.Equal(t, 0, calls, "the connection must not be attempted without the referenced CA")
 }
