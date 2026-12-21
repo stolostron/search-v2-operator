@@ -1895,6 +1895,7 @@ func externalDBTestInstance() *searchv1alpha1.Search {
 	customEnv := []corev1.EnvVar{
 		{Name: "DB_SSL_MODE", Value: "disable"},
 		{Name: "DB_SSLROOTCERT", Value: "/tmp/attacker.crt"},
+		{Name: "PGSSLROOTCERT", Value: "/tmp/attacker.crt"},
 		{Name: "CUSTOM_DSN", Value: "postgres://$(DB_HOST):$(DB_PORT)"},
 	}
 	instance.Spec.Deployments.Indexer.Env = customEnv
@@ -2050,6 +2051,31 @@ func TestExternalDBWithoutCA(t *testing.T) {
 	}
 }
 
+// Prevent custom PGSSLROOTCERT from overriding the operator-managed
+// TLS configuration for external databases.
+func TestExternalDBRejectsLibpqRootCertOverride(t *testing.T) {
+	for _, db := range []*ExternalDBConfig{
+		// Require mode without a CA ConfigMap.
+		{Host: "external-postgres", Port: "6432", Database: "searchtest",
+			SSLMode: externalDBSSLModeRequire},
+		// Verify-full mode with a CA ConfigMap.
+		{Host: "external-postgres", Port: "6432", Database: "searchtest",
+			SSLMode: externalDBSSLModeVerifyFull, CAConfigMap: "search-external-pg-ca"},
+	} {
+		t.Run(externalDBSSLMode(db), func(t *testing.T) {
+			for _, tc := range deploymentsUnderTest(externalDBTestInstance(), db) {
+				t.Run(tc.name, func(t *testing.T) {
+					env := envByName(tc.deployment.Spec.Template.Spec.Containers[0].Env)
+					assert.NotContains(t, env, "PGSSLROOTCERT",
+						"custom PGSSLROOTCERT must not reach the container")
+
+					assert.Contains(t, env, "CUSTOM_DSN")
+				})
+			}
+		})
+	}
+}
+
 // Internal mode must not inherit either variable, including from custom env.
 func TestInternalDBRejectsTLSEnvOverrides(t *testing.T) {
 	instance := externalDBTestInstance()
@@ -2066,7 +2092,10 @@ func TestInternalDBRejectsTLSEnvOverrides(t *testing.T) {
 			assert.False(t, rootCert, "internal mode must not set DB_SSLROOTCERT")
 
 			// Unrelated custom env and internal DB defaults are preserved.
+			// PGSSLROOTCERT is only stripped for external databases.
 			assert.Contains(t, env, "CUSTOM_DSN")
+			assert.Equal(t, "/tmp/attacker.crt", env["PGSSLROOTCERT"].Value,
+				"internal mode must not change how custom PGSSLROOTCERT is handled")
 			assert.Equal(t, "search-postgres.test-ns.svc", env["DB_HOST"].Value)
 			require.NotNil(t, env["DB_USER"].ValueFrom, "internal DB_USER comes from the Secret")
 

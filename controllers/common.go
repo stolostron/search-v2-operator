@@ -914,6 +914,11 @@ const (
 // externalDBTLSEnvVars are derived from the external database configuration.
 var externalDBTLSEnvVars = []string{"DB_SSL_MODE", "DB_SSLROOTCERT"}
 
+// externalDBLibpqEnvVars are filtered from custom env to keep workload
+// TLS settings consistent with preflight validation. pgx can read
+// PGSSLROOTCERT when sslrootcert is omitted from the connection string.
+var externalDBLibpqEnvVars = []string{"PGSSLROOTCERT"}
+
 func removeEnvVars(env []corev1.EnvVar, names ...string) []corev1.EnvVar {
 	return slices.DeleteFunc(env, func(entry corev1.EnvVar) bool {
 		return slices.Contains(names, entry.Name)
@@ -927,8 +932,11 @@ func setExternalPostgresEnv(
 	db *ExternalDBConfig,
 	secretName, userKey, passwordKey string,
 ) []corev1.EnvVar {
-	env = removeEnvVars(env, append([]string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"},
-		externalDBTLSEnvVars...)...)
+	env = removeEnvVars(env, slices.Concat(
+		[]string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASS"},
+		externalDBTLSEnvVars,
+		externalDBLibpqEnvVars,
+	)...)
 
 	dbEnv := []corev1.EnvVar{
 		newEnvVar("DB_HOST", strings.ReplaceAll(db.Host, "$", "$$")),
