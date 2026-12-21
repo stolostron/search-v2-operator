@@ -74,6 +74,8 @@ func (r *SearchReconciler) APIDeployment(instance *searchv1alpha1.Search,
 			externalDBReaderUserKey,
 			externalDBReaderPasswordKey,
 		)
+	} else {
+		apiContainer.Env = removeEnvVars(apiContainer.Env, externalDBTLSEnvVars...)
 	}
 	apiContainer.Resources = getResourceRequirements(apiDeploymentName, instance)
 	volumes := []corev1.Volume{
@@ -85,6 +87,10 @@ func (r *SearchReconciler) APIDeployment(instance *searchv1alpha1.Search,
 				},
 			},
 		},
+	}
+	if useExternalDBCA(externalDB) {
+		apiContainer.VolumeMounts = append(apiContainer.VolumeMounts, externalDBCAVolumeMount())
+		volumes = append(volumes, externalDBCAVolume(externalDB.CAConfigMap))
 	}
 	apiContainer.ImagePullPolicy = getImagePullPolicy(deploymentName, instance)
 	apiContainer.SecurityContext = getContainerSecurityContext()

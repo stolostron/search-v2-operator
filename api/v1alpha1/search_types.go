@@ -75,6 +75,14 @@ type SearchSpec struct {
 	//   database-port   Port of the PostgreSQL instance. Defaults to 5432 when the
 	//                   key is omitted. When the key is present it must be a number
 	//                   between 1 and 65535; an empty value is rejected.
+	//   db-ssl-mode     TLS mode used to connect: require (the default when the key
+	//                   is omitted), verify-ca, or verify-full. An empty or
+	//                   unsupported value is rejected.
+	//   ca-configmap    Name of a ConfigMap, in the same namespace as this Search CR,
+	//                   holding a PEM CA bundle under the key ca.crt. Defaults to the
+	//                   system trust store when the key is omitted; an empty value is
+	//                   rejected. With db-ssl-mode require, supplying a CA verifies
+	//                   the certificate chain but not the hostname.
 	ExternalDBInstance string `json:"externalDBInstance,omitempty"`
 
 	// +optional

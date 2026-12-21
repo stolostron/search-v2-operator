@@ -457,6 +457,52 @@ func (r *SearchReconciler) mapExternalDBSecret(ctx context.Context, obj client.O
 	return requests
 }
 
+// mapExternalDBCAConfigMap enqueues Search CRs whose external PostgreSQL Secret
+// references the given CA ConfigMap. Rotating or deleting the ConfigMap leaves
+// the Secret untouched, so nothing else would trigger a reconcile.
+func (r *SearchReconciler) mapExternalDBCAConfigMap(ctx context.Context, obj client.Object) []reconcile.Request {
+	// The cached Secret has no Data: the manager's cache strips it to save
+	// memory (see cacheOptionsByResourceKind), so the reference can only be
+	// read through the uncached reader.
+	if obj.GetName() == "" || r.APIReader == nil {
+		return nil
+	}
+
+	searchList := &searchv1alpha1.SearchList{}
+	if err := r.List(ctx, searchList, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.Error(err, "Failed to list Search CRs while mapping an external PostgreSQL CA ConfigMap")
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for _, instance := range searchList.Items {
+		if instance.Spec.ExternalDBInstance == "" {
+			continue
+		}
+
+		secret := &corev1.Secret{}
+		secretKey := types.NamespacedName{
+			Namespace: instance.Namespace,
+			Name:      instance.Spec.ExternalDBInstance,
+		}
+		if err := r.APIReader.Get(ctx, secretKey, secret); err != nil {
+			continue
+		}
+		if caConfigMap, ok := externalDBSecretLookup(secret, externalDBCAConfigMapKey); !ok ||
+			caConfigMap != obj.GetName() {
+			continue
+		}
+
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Name:      instance.Name,
+				Namespace: instance.Namespace,
+			},
+		})
+	}
+	return requests
+}
+
 // checkExternalDBConnection supports a connection validator override for testing.
 func (r *SearchReconciler) checkExternalDBConnection(ctx context.Context, db *ExternalDBConfig) error {
 	if r.validateExternalDBConn != nil {
@@ -538,6 +584,11 @@ func (r *SearchReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return nil
 			}), builder.WithPredicates(configMapPred)).
+		// Watch customer-owned external PostgreSQL CA ConfigMaps without owner
+		// references. Kept separate from the watch above so that deleting the
+		// referenced CA is reported without reconciling on every other
+		// ConfigMap deletion.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapExternalDBCAConfigMap)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, a client.Object) []reconcile.Request {
 				// Trigger reconcile if search pod
